@@ -118,6 +118,7 @@ func newHistogramVec() *prometheus.HistogramVec {
 	return prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name: "prow_job_runtime_seconds",
+			Help: "Time between ProwJob state transitions in seconds.",
 			Buckets: []float64{
 				time.Minute.Seconds() / 2,
 				(1 * time.Minute).Seconds(),
