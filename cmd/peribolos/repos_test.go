@@ -95,7 +95,7 @@ func TestConfigureReposWithDefaults(t *testing.T) {
 				DeleteBranchOnMerge: new(true),
 			},
 			repo: org.Repo{
-				DeleteBranchOnMerge: new(false),
+				RepoSettings: org.RepoSettings{DeleteBranchOnMerge: new(false)},
 			},
 			existing: []github.FullRepo{deleteBranches},
 			want:     disabled,
@@ -140,7 +140,7 @@ func TestConfigureReposWithDefaults(t *testing.T) {
 					"repo": tc.repo,
 				},
 			}
-			if err := configureRepos(options{}, fc, "example", cfg); err != nil {
+			if err := configureRepos(options{}, fc, "example", cfg, nil); err != nil {
 				t.Fatal(err)
 			}
 			if diff := cmp.Diff(map[string]github.FullRepo{"repo": tc.want}, fc.repos); diff != "" {
@@ -162,7 +162,7 @@ func TestConfigureReposWithDefaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := configureRepos(options{}, fc, "example", cfg); err != nil {
+		if err := configureRepos(options{}, fc, "example", cfg, nil); err != nil {
 			t.Fatal(err)
 		}
 		want := map[string]github.FullRepo{
@@ -381,7 +381,7 @@ func TestConfigureReposSquashSettings(t *testing.T) {
 					},
 				},
 			}
-			err := configureRepos(options{}, fc, "example", cfg)
+			err := configureRepos(options{}, fc, "example", cfg, nil)
 			if tc.wantErr {
 				if err == nil || !strings.Contains(err.Error(), "repo repo: invalid squash merge settings") {
 					t.Fatalf("expected clear squash settings error, got %v", err)
@@ -521,7 +521,7 @@ func TestConfigureArchivedReposWithUnsetArchival(t *testing.T) {
 				RepoDefaults: tc.defaults,
 				Repos:        map[string]org.Repo{tc.repoName: tc.repo},
 			}
-			if err := configureRepos(options{}, fc, "example", cfg); (err != nil) != tc.wantErr {
+			if err := configureRepos(options{}, fc, "example", cfg, nil); (err != nil) != tc.wantErr {
 				t.Fatalf("unexpected configureRepos result: %v", err)
 			}
 			if diff := cmp.Diff(map[string]github.FullRepo{"repo": current}, fc.repos); diff != "" {
@@ -551,9 +551,11 @@ func TestNewRepoUpdateRequestSquashSettings(t *testing.T) {
 			},
 			repoName: "renamed-repo",
 			repo: org.Repo{
-				Description:              new("updated"),
-				SquashMergeCommitTitle:   &title,
-				SquashMergeCommitMessage: &message,
+				Description: new("updated"),
+				RepoSettings: org.RepoSettings{
+					SquashMergeCommitTitle:   &title,
+					SquashMergeCommitMessage: &message,
+				},
 			},
 			want: github.RepoUpdateRequest{
 				RepoRequest: github.RepoRequest{
@@ -573,8 +575,10 @@ func TestNewRepoUpdateRequestSquashSettings(t *testing.T) {
 			},
 			repoName: "repo",
 			repo: org.Repo{
-				SquashMergeCommitTitle:   &title,
-				SquashMergeCommitMessage: &message,
+				RepoSettings: org.RepoSettings{
+					SquashMergeCommitTitle:   &title,
+					SquashMergeCommitMessage: &message,
+				},
 			},
 			want: github.RepoUpdateRequest{
 				RepoRequest: github.RepoRequest{SquashMergeCommitMessage: &message},
@@ -589,7 +593,7 @@ func TestNewRepoUpdateRequestSquashSettings(t *testing.T) {
 				SquashMergeCommitMessage: "BLANK",
 			},
 			repoName: "repo",
-			repo:     org.Repo{SquashMergeCommitMessage: &message},
+			repo:     org.Repo{RepoSettings: org.RepoSettings{SquashMergeCommitMessage: &message}},
 			want: github.RepoUpdateRequest{
 				RepoRequest: github.RepoRequest{SquashMergeCommitMessage: &message},
 			},
@@ -603,7 +607,7 @@ func TestNewRepoUpdateRequestSquashSettings(t *testing.T) {
 				SquashMergeCommitMessage: message,
 			},
 			repoName: "repo",
-			repo:     org.Repo{SquashMergeCommitMessage: &message},
+			repo:     org.Repo{RepoSettings: org.RepoSettings{SquashMergeCommitMessage: &message}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
