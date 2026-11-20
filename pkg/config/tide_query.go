@@ -22,7 +22,28 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 )
+
+// ParseTideQueries reads and resolves GitHub queries from one Prow YAML document.
+// It validates the queries and presets without loading the rest of Prow's
+// configuration or deduplicating queries.
+func ParseTideQueries(data []byte) (TideQueries, error) {
+	var doc struct {
+		Tide struct {
+			Queries      []TideQuerySpec   `json:"queries"`
+			QueryPresets []TideQueryPreset `json:"query_presets"`
+		} `json:"tide"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	tide := TideGitHubConfig{Queries: doc.Tide.Queries, QueryPresets: doc.Tide.QueryPresets}
+	if err := tide.resolveQueries(); err != nil {
+		return nil, err
+	}
+	return tide.ResolvedQueries(), nil
+}
 
 func (f TideQueryFragment) query() TideQuery {
 	return TideQuery{
