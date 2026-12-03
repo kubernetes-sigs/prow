@@ -33,20 +33,61 @@ type executor interface {
 // Censor censors content to remove secrets
 type Censor func(content []byte) []byte
 
-// credentialURLRegex is a pre-compiled regex for censoring URL credentials
-// Match URLs like git clone https://username:token@gitlab.com:443/group/project.git
-// Groups: 1:(https://username:) 2:(token) 3:(@gitlab.com:443)
-var credentialURLRegex = regexp.MustCompile(`(https?://[^:]+:)([^@]+)(@[^/\s:]+(?::[0-9]+)?)`)
+// Match URLs within command arguments and Git diagnostics. Allow a single quote
+// in userinfo, but stop at a single quote following the URL.
+var embeddedHTTPURL = regexp.MustCompile(`(?i)https?://(?:[^/[:space:]<>"@]+@)?[^[:space:]<>"']+`)
 
-// censorURLCredentials censors credentials in URLs
-// It replaces the password/token part of URLs with "xxxxx"
+// Fallback for malformed HTTP URLs where net/url cannot parse userinfo.
+var credentialURLRegex = regexp.MustCompile(`(?i)(https?://[^:/@\s]+:)[^@\s]+(@[^/\s:]+(?::[0-9]+)?)`)
+
+// censorURLCredentials replaces passwords and HTTP tokens in URLs with "xxxxx".
 func censorURLCredentials(s string) string {
-	if u, err := url.Parse(s); err == nil && u.User != nil {
-		return u.Redacted()
+	if !strings.ContainsAny(s, " \t\r\n") {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			return redactURL(s, u)
+		}
 	}
 
-	// Fallback to regex for URLs embedded in command arguments
-	return credentialURLRegex.ReplaceAllString(s, "${1}xxxxx${3}")
+	return embeddedHTTPURL.ReplaceAllStringFunc(s, func(raw string) string {
+		if u, err := url.Parse(raw); err == nil {
+			return redactURL(raw, u)
+		}
+		return credentialURLRegex.ReplaceAllString(raw, "${1}xxxxx${2}")
+	})
+}
+
+func redactURL(raw string, u *url.URL) string {
+	changed := false
+	if u.Scheme == "http" || u.Scheme == "https" {
+		if u.User != nil {
+			// Some Git servers accept a token in place of a username.
+			password, hasPassword := u.User.Password()
+			username := u.User.Username()
+			if !hasPassword {
+				u.User = url.User("xxxxx")
+				changed = true
+			} else if password == "" || strings.HasPrefix(username, "ghp_") || strings.HasPrefix(username, "github_pat_") {
+				u.User = url.UserPassword("xxxxx", password)
+				changed = true
+			}
+		}
+		if u.RawQuery != "" {
+			query := strings.Split(u.RawQuery, "&")
+			for i, field := range query {
+				key, value, _ := strings.Cut(field, "=")
+				decodedKey, err := url.QueryUnescape(key)
+				if err == nil && value != "" && (strings.EqualFold(decodedKey, "token") || strings.EqualFold(decodedKey, "access_token")) {
+					query[i] = key + "=xxxxx"
+					changed = true
+				}
+			}
+			u.RawQuery = strings.Join(query, "&")
+		}
+	}
+	if _, hasPassword := u.User.Password(); hasPassword || changed {
+		return u.Redacted()
+	}
+	return raw
 }
 
 func NewCensoringExecutor(dir string, censor Censor, logger *logrus.Entry) (executor, error) {
@@ -94,6 +135,8 @@ func (e *censoringExecutor) Run(args ...string) ([]byte, error) {
 	b, err := e.execute(e.dir, e.git, args...)
 	b = e.censor(b)
 	if err != nil {
+		// Git diagnostics can repeat URLs whose credentials were never registered.
+		b = []byte(censorURLCredentials(string(b)))
 		logger.WithError(err).WithField("output", string(b)).Debug("Running command failed.")
 	} else {
 		logger.Debug("Running command succeeded.")
