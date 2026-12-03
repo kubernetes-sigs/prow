@@ -207,6 +207,38 @@ func TestInteractor_CloneWithRepoOpts(t *testing.T) {
 	}
 }
 
+func TestInteractor_CloneDoesNotLogCredentials(t *testing.T) {
+	const (
+		token = "ghs_example_clone_token"
+		from  = "https://x-access-token:" + token + "@example.invalid/org/repo"
+		dir   = "/secondaryclone"
+	)
+	logger, hook := logrustest.NewNullLogger()
+	executor := &fakeExecutor{
+		responses: map[string]execResponse{"clone " + from + " " + dir: {}},
+	}
+	i := interactor{executor: executor, dir: dir, logger: logrus.NewEntry(logger)}
+	if err := i.CloneWithRepoOpts(from, RepoOpts{}); err != nil {
+		t.Fatalf("CloneWithRepoOpts failed: %v", err)
+	}
+	if want := [][]string{{"clone", from, dir}}; !reflect.DeepEqual(executor.records, want) {
+		t.Error("git clone did not receive the original source URL")
+	}
+	entries := hook.AllEntries()
+	if len(entries) == 0 {
+		t.Fatal("expected a log entry but got none")
+	}
+	for _, entry := range entries {
+		logged, err := entry.String()
+		if err != nil {
+			t.Fatalf("could not format log entry: %v", err)
+		}
+		if strings.Contains(logged, token) {
+			t.Error("clone log contains the token")
+		}
+	}
+}
+
 func TestInteractor_MirrorClone(t *testing.T) {
 	var testCases = []struct {
 		name          string

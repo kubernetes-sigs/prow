@@ -152,7 +152,7 @@ func (i *interactor) Clone(from string) error {
 // CloneWithRepoOpts clones the repository from a local path, but additionally
 // use any repository options (RepoOpts) to customize the clone behavior.
 func (i *interactor) CloneWithRepoOpts(from string, repoOpts RepoOpts) error {
-	i.logger.Infof("Creating a clone of the repo at %s from %s", i.dir, from)
+	i.logger.Infof("Creating a clone of the repo at %s from %s", i.dir, censorURLCredentials(from))
 	cloneArgs := []string{"clone"}
 
 	if repoOpts.ShareObjectsWithPrimaryClone {
