@@ -18,6 +18,8 @@ limitations under the License.
 package logrusutil
 
 import (
+	"bytes"
+	"encoding/json"
 	"maps"
 	"sync"
 	"time"
@@ -40,17 +42,37 @@ type DefaultFieldsFormatter struct {
 	PrintLineNumber  bool
 }
 
+var standardLoggerConfig struct {
+	sync.Mutex
+	censorer secretutil.Censorer
+}
+
+// InstallStandardLoggerCensorer enables censoring on the standard logger and
+// preserves it across Init calls. Call it once during package initialization.
+func InstallStandardLoggerCensorer(censorer secretutil.Censorer) {
+	standardLoggerConfig.Lock()
+	defer standardLoggerConfig.Unlock()
+	standardLoggerConfig.censorer = censorer
+	logrus.SetFormatter(NewFormatterWithCensor(logrus.StandardLogger().Formatter, censorer))
+}
+
 // Init set Logrus formatter
 // if DefaultFieldsFormatter.wrappedFormatter is nil &logrus.JSONFormatter{} will be used instead
 func Init(formatter *DefaultFieldsFormatter) {
 	if formatter == nil {
 		return
 	}
-	if formatter.WrappedFormatter == nil {
-		formatter.WrappedFormatter = &logrus.JSONFormatter{}
+	configured := *formatter
+	if configured.WrappedFormatter == nil {
+		configured.WrappedFormatter = &logrus.JSONFormatter{}
 	}
-	logrus.SetFormatter(formatter)
-	logrus.SetReportCaller(formatter.PrintLineNumber)
+	standardLoggerConfig.Lock()
+	if censorer := standardLoggerConfig.censorer; censorer != nil {
+		configured.WrappedFormatter = NewFormatterWithCensor(configured.WrappedFormatter, censorer)
+	}
+	logrus.SetFormatter(&configured)
+	logrus.SetReportCaller(configured.PrintLineNumber)
+	standardLoggerConfig.Unlock()
 
 	// set the logger used by controller-runtime
 	log.SetLogger(logrusr.New(logrus.StandardLogger()))
@@ -93,18 +115,81 @@ type CensoringFormatter struct {
 }
 
 func (f CensoringFormatter) Format(entry *logrus.Entry) ([]byte, error) {
-	// Depending on the formatter in the delegate, the message will actually
-	// change shape/content - think of a message with newlines or quotes going
-	// to a JSON output. In order to catch this, we need to pre-censor the message.
-	message := []byte(entry.Message)
-	f.censorer.Censor(&message)
-	entry.Message = string(message)
-	raw, err := f.delegate.Format(entry)
+	// Formatters can escape newlines and quotes, so censor strings before formatting.
+	censoredEntry := *entry
+	censoredEntry.Message = f.censorString(entry.Message)
+	copiedFields := false
+	for key, field := range entry.Data {
+		value, ok := field.(string)
+		if !ok {
+			continue
+		}
+		censored := f.censorString(value)
+		if censored == value {
+			continue
+		}
+		if !copiedFields {
+			censoredEntry.Data = maps.Clone(entry.Data)
+			copiedFields = true
+		}
+		censoredEntry.Data[key] = censored
+	}
+	raw, err := f.delegate.Format(&censoredEntry)
 	if err != nil {
 		return raw, err
 	}
-	f.censorer.Censor(&raw)
-	return raw, nil
+
+	// The formatter can turn values such as errors into strings. Keep censoring
+	// these, but preserve JSON keys and decode escaped values before censoring.
+	censored := bytes.Clone(raw)
+	f.censorer.Censor(&censored)
+	if bytes.Equal(raw, censored) && bytes.IndexByte(raw, '\\') < 0 {
+		return raw, nil
+	}
+	if !json.Valid(raw) {
+		return censored, nil
+	}
+	return f.censorJSONStrings(raw), nil
+}
+
+func (f CensoringFormatter) censorString(value string) string {
+	text := []byte(value)
+	f.censorer.Censor(&text)
+	return string(text)
+}
+
+func (f CensoringFormatter) censorJSONStrings(raw []byte) []byte {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var result []byte
+	var lastOffset int
+	for {
+		start := int(decoder.InputOffset())
+		token, err := decoder.Token()
+		if err != nil {
+			break // The caller has already validated the JSON.
+		}
+		value, ok := token.(string)
+		if !ok {
+			continue
+		}
+		end := int(decoder.InputOffset())
+		if bytes.HasPrefix(bytes.TrimLeft(raw[end:], " \t\r\n"), []byte(":")) {
+			continue // This token is an object key.
+		}
+		if censored := f.censorString(value); censored != value {
+			// The previous token's offset may precede a comma or colon.
+			start += bytes.IndexByte(raw[start:end], '"')
+			encoded, _ := json.Marshal(censored) // Marshaling a string cannot fail.
+			result = append(result, raw[lastOffset:start]...)
+			result = append(result, encoded...)
+			lastOffset = end
+		}
+	}
+	if lastOffset == 0 {
+		return raw
+	}
+	return append(result, raw[lastOffset:]...)
 }
 
 // NewCensoringFormatter generates a `CensoringFormatter` with

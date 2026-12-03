@@ -22,7 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/prow/pkg/logrusutil"
@@ -38,24 +37,27 @@ func init() {
 		expiringTokens:    make(map[string]time.Time),
 		ReloadingCensorer: secretutil.NewCensorer(),
 	}
-	logrus.SetFormatter(logrusutil.NewFormatterWithCensor(logrus.StandardLogger().Formatter, secretAgent.ReloadingCensorer))
+	logrusutil.InstallStandardLoggerCensorer(secretAgent.ReloadingCensorer)
 }
 
 // Start creates goroutines to monitor the files that contain the secret value.
-// Additionally, Start wraps the current standard logger formatter with a
-// censoring formatter that removes secret occurrences from the logs.
 func (a *agent) Start(paths []string) error {
+	a.Lock()
 	a.secretsMap = make(map[string]secretReloader, len(paths))
 	a.expiringTokens = make(map[string]time.Time)
-	a.ReloadingCensorer = secretutil.NewCensorer()
+	if a.ReloadingCensorer == nil {
+		a.ReloadingCensorer = secretutil.NewCensorer()
+	} else {
+		// The standard logger holds a reference to the singleton's censorer.
+		a.ReloadingCensorer.Refresh()
+	}
+	a.Unlock()
 
 	for _, path := range paths {
 		if err := a.Add(path); err != nil {
 			return fmt.Errorf("failed to load secret at %s: %w", path, err)
 		}
 	}
-
-	logrus.SetFormatter(logrusutil.NewFormatterWithCensor(logrus.StandardLogger().Formatter, a.ReloadingCensorer))
 
 	return nil
 }
@@ -156,6 +158,7 @@ func (a *agent) setSecret(secretPath string, secretValue secretReloader) {
 func (a *agent) refreshCensorer() {
 	now := time.Now()
 	a.Lock()
+	defer a.Unlock()
 	for s, exp := range a.expiringTokens {
 		if !exp.After(now) {
 			delete(a.expiringTokens, s)
@@ -168,7 +171,6 @@ func (a *agent) refreshCensorer() {
 	for s := range a.expiringTokens {
 		secrets = append(secrets, []byte(s))
 	}
-	a.Unlock()
 	a.ReloadingCensorer.RefreshBytes(secrets...)
 }
 

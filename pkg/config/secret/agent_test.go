@@ -17,11 +17,14 @@ limitations under the License.
 package secret
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +32,95 @@ import (
 
 	"sigs.k8s.io/prow/pkg/logrusutil"
 	"sigs.k8s.io/prow/pkg/secretutil"
+	"sigs.k8s.io/prow/pkg/version"
 )
+
+func TestComponentInitPreservesLogCensoring(t *testing.T) {
+	logger := logrus.StandardLogger()
+	formatter, reportCaller := logger.Formatter, logger.ReportCaller
+	t.Cleanup(func() {
+		logrus.SetFormatter(formatter)
+		logrus.SetReportCaller(reportCaller)
+	})
+
+	// Use a token that JSON would escape if censored only after formatting.
+	const token = "component-init-\"token\"\nwith-a-newline"
+	const plainToken = "component-init-plain-token"
+	register := func(secret string) {
+		AddExpiringToken(secret, time.Now().Add(time.Hour))
+		t.Cleanup(func() { secretAgent.addExpiringToken(secret, time.Now()) })
+	}
+	register(token)
+	register(plainToken)
+	logrusutil.ComponentInit()
+
+	previousOutput := logger.Out
+	logFields := func(fields logrus.Fields, message string) logrus.Fields {
+		t.Helper()
+		var output bytes.Buffer
+		logrus.SetOutput(&output)
+		logrus.WithFields(fields).WithField("test_entry", true).Info(message)
+		logrus.SetOutput(previousOutput)
+		for _, line := range bytes.Split(output.Bytes(), []byte("\n")) {
+			if !bytes.Contains(line, []byte(`"test_entry":true`)) {
+				continue
+			}
+			var record logrus.Fields
+			if err := json.Unmarshal(line, &record); err != nil {
+				t.Fatalf("expected a JSON log entry: %v", err)
+			}
+			return record
+		}
+		t.Fatal("missing test log entry")
+		return nil
+	}
+
+	censoredToken := strings.Repeat("X", len(token))
+	escaped := logFields(logrus.Fields{
+		"error": fmt.Errorf("error includes %s", token),
+		"data":  map[string]string{"detail": token},
+	}, "component started")
+	if got := escaped["error"]; got != "error includes "+censoredToken {
+		t.Errorf("escaped error = %q, want token censored", got)
+	}
+	if got := escaped["data"]; !reflect.DeepEqual(got, map[string]any{"detail": censoredToken}) {
+		t.Errorf("escaped nested value = %v, want token censored", got)
+	}
+
+	// Short secrets can also match a JSON field name or delimiter.
+	register("id")
+	register(`"`)
+	fields := logFields(logrus.Fields{
+		"error": fmt.Errorf("error includes %s", plainToken),
+		"id":    42,
+		"token": token,
+		"data":  map[string]string{"detail": plainToken},
+	}, "component started with "+token)
+	for key, want := range map[string]string{
+		"msg":       "component started with " + censoredToken,
+		"token":     censoredToken,
+		"error":     "error includes " + strings.Repeat("X", len(plainToken)),
+		"component": version.Name,
+		"level":     "info",
+		"severity":  "info",
+	} {
+		if got := fields[key]; got != want {
+			t.Errorf("log field %q = %q, want %q", key, got, want)
+		}
+	}
+	if got := fields["id"]; got != float64(42) {
+		t.Errorf("log field %q = %v, want 42", "id", got)
+	}
+	wantData := map[string]any{"detail": strings.Repeat("X", len(plainToken))}
+	if got := fields["data"]; !reflect.DeepEqual(got, wantData) {
+		t.Errorf("log field %q = %v, want %v", "data", got, wantData)
+	}
+	for _, key := range []string{"file", "func", "time"} {
+		if value, ok := fields[key].(string); !ok || value == "" {
+			t.Errorf("expected populated log field %q, got %v", key, fields[key])
+		}
+	}
+}
 
 func TestAddExpiringToken(t *testing.T) {
 	testCases := []struct {
