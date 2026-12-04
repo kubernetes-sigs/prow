@@ -2182,13 +2182,16 @@ type searchQuery struct {
 		Cost      githubql.Int
 		Remaining githubql.Int
 	}
-	Search struct {
-		PageInfo struct {
-			HasNextPage githubql.Boolean
-			EndCursor   githubql.String
-		}
-		Nodes []PRNode
-	} `graphql:"search(type: ISSUE, first: $searchPageSize, after: $searchCursor, query: $query)"`
+	Search searchResult `graphql:"search(type: ISSUE, first: $searchPageSize, after: $searchCursor, query: $query)"`
+}
+
+type searchResult struct {
+	IssueCount githubql.Int
+	PageInfo   struct {
+		HasNextPage githubql.Boolean
+		EndCursor   githubql.String
+	}
+	Nodes []PRNode
 }
 
 // orgRepoQueryStrings returns the GitHub query strings for given orgs and
