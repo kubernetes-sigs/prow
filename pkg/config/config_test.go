@@ -3992,10 +3992,10 @@ periodics:
 			expectedProwIgnored: &ignoredObject,
 		},
 		{
-			name:          "conflicting ignored metadata is rejected",
-			directory:     map[string]string{"a.yaml": "prow_ignored: {owner: test-platform}\n"},
-			file:          "prow_ignored: {owner: other-team}\n",
-			expectedError: "conflicting prow_ignored values in job configs",
+			name:                "differing ignored metadata keeps the first value",
+			directory:           map[string]string{"a.yaml": "prow_ignored: {owner: test-platform}\n"},
+			file:                "prow_ignored: {owner: other-team}\n",
+			expectedProwIgnored: &ignored,
 		},
 		{
 			name: "duplicate presets in a single file are rejected",
@@ -4192,10 +4192,19 @@ func TestLoadJobConfigSettings(t *testing.T) {
 			expectedProwIgnored: &ignored,
 		},
 		{
-			name:          "conflicting metadata in main and job configs is rejected",
-			prowConfig:    "prow_ignored: {owner: test-platform}\n",
-			jobConfigs:    []string{"prow_ignored: {owner: other-team}\n"},
-			expectedError: "conflicting prow_ignored values in job configs",
+			name:                "main config metadata is kept over differing job config metadata",
+			prowConfig:          "prow_ignored: {owner: test-platform}\n",
+			jobConfigs:          []string{"prow_ignored: {owner: other-team}\n"},
+			expectedProwIgnored: &ignored,
+		},
+		{
+			name: "job configs with differing metadata load",
+			jobConfigs: []string{
+				"prow_ignored: {owner: test-platform}\n",
+				"prow_ignored: {owner: other-team}\n",
+				"prow_ignored: {owner: third-team}\n",
+			},
+			expectedProwIgnored: &ignored,
 		},
 	}
 	for _, tc := range testCases {
