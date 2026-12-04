@@ -20,6 +20,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"os"
 	"strconv"
@@ -178,6 +179,32 @@ func (s syncStats) fields() logrus.Fields {
 	}
 }
 
+// intervalPhase returns a stable offset in [0, interval) for a job, derived
+// only from its name. Two jobs with different names get independent phases;
+// the same job gets the same phase on every horologium in every process.
+func intervalPhase(name string, interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	// Hash.Write never returns an error.
+	_, _ = h.Write([]byte(name))
+	return time.Duration(h.Sum64() % uint64(interval))
+}
+
+// lastAnchoredTick returns the most recent scheduled time at or before now,
+// where the scheduled times are k*interval + phase counted from the Unix epoch.
+func lastAnchoredTick(now time.Time, interval, phase time.Duration) time.Time {
+	offset := now.UnixNano() - int64(phase)
+	// Go's % keeps the sign of the dividend; floor the result so that instants
+	// before the Unix epoch land on the grid point at or before them too.
+	rem := offset % int64(interval)
+	if rem < 0 {
+		rem += int64(interval)
+	}
+	return time.Unix(0, offset-rem+int64(phase))
+}
+
 func sync(prowJobClient ctrlruntimeclient.Client, cfg *config.Config, cr cronClient, now time.Time) (syncStats, error) {
 	var stats syncStats
 	jobs := &prowapi.ProwJobList{}
@@ -207,13 +234,17 @@ func sync(prowJobClient ctrlruntimeclient.Client, cfg *config.Config, cr cronCli
 		switch {
 		case p.Cron == "": // no cron expression is set, we use interval to trigger
 			if j.Complete() {
-				intervalRef := j.Status.StartTime.Time
-				intervalDuration := p.GetInterval()
-				if p.MinimumInterval != "" {
-					intervalRef = j.Status.CompletionTime.Time
-					intervalDuration = p.GetMinimumInterval()
+				switch {
+				case p.MinimumInterval != "":
+					// minimum_interval is defined relative to the previous run's
+					// completion, so it is deliberately not anchored.
+					shouldTrigger = now.Sub(j.Status.CompletionTime.Time) > p.GetMinimumInterval()
+				case cfg.Horologium.SpreadIntervalPeriodics && p.GetInterval() > 0:
+					tick := lastAnchoredTick(now, p.GetInterval(), intervalPhase(p.Name, p.GetInterval()))
+					shouldTrigger = j.Status.StartTime.Time.Before(tick)
+				default:
+					shouldTrigger = now.Sub(j.Status.StartTime.Time) > p.GetInterval()
 				}
-				shouldTrigger = now.Sub(intervalRef) > intervalDuration
 			}
 		case cronTriggers.Has(p.Name):
 			shouldTrigger = j.Complete()
