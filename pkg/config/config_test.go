@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -3915,18 +3916,102 @@ func TestReadJobConfigsMultiplePaths(t *testing.T) {
 }
 
 func TestReadJobConfigsFileAndDirectory(t *testing.T) {
+	ignored := json.RawMessage(`{"owner":"test-platform"}`)
+	ignoredList := json.RawMessage(`["first","second"]`)
+	ignoredObject := json.RawMessage(`{"a":1,"b":2}`)
 	testCases := []struct {
-		name          string
-		directory     map[string]string
-		file          string
-		expected      []string
-		expectedError string
+		name                    string
+		directory               map[string]string
+		file                    string
+		expected                []string
+		expectedDecorateAllJobs bool
+		expectedProwIgnored     *json.RawMessage
+		expectedError           string
+		fileFirst               bool
 	}{
 		{
 			name:      "a file and a directory are merged",
 			directory: map[string]string{"a.yaml": periodicJobConfig("in-directory")},
 			file:      periodicJobConfig("in-file"),
 			expected:  []string{"in-directory", "in-file"},
+		},
+		{
+			name: "an empty directory and a file preserve file-level settings",
+			file: `decorate_all_jobs: true
+prow_ignored:
+  owner: test-platform
+periodics:
+- name: in-file
+`,
+			expected:                []string{"in-file"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                    "settings from a directory survive merging a later file",
+			directory:               map[string]string{"a.yaml": "decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n" + periodicJobConfig("in-directory")},
+			file:                    periodicJobConfig("in-file"),
+			expected:                []string{"in-directory", "in-file"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                    "settings from a later file are merged",
+			directory:               map[string]string{"a.yaml": periodicJobConfig("in-directory")},
+			file:                    "decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n" + periodicJobConfig("in-file"),
+			expected:                []string{"in-directory", "in-file"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                    "settings from a file survive merging a later directory",
+			directory:               map[string]string{"a.yaml": "decorate_all_jobs: false\n" + periodicJobConfig("in-directory")},
+			file:                    "decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n" + periodicJobConfig("in-file"),
+			expected:                []string{"in-directory", "in-file"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+			fileFirst:               true,
+		},
+		{
+			name:                "identical ignored metadata is preserved",
+			directory:           map[string]string{"a.yaml": "prow_ignored: {owner: test-platform}\n"},
+			file:                "prow_ignored: {owner: test-platform}\n",
+			expectedProwIgnored: &ignored,
+		},
+		{
+			name:                "ignored metadata accepts values other than objects",
+			directory:           map[string]string{"a.yaml": "prow_ignored: [first, second]\n"},
+			file:                periodicJobConfig("in-file"),
+			expected:            []string{"in-file"},
+			expectedProwIgnored: &ignoredList,
+		},
+		{
+			name:                "ignored metadata key ordering does not cause a conflict",
+			directory:           map[string]string{"a.yaml": "prow_ignored: {a: 1, b: 2}\n"},
+			file:                "prow_ignored: {b: 2, a: 1}\n",
+			expectedProwIgnored: &ignoredObject,
+		},
+		{
+			name:          "conflicting ignored metadata is rejected",
+			directory:     map[string]string{"a.yaml": "prow_ignored: {owner: test-platform}\n"},
+			file:          "prow_ignored: {owner: other-team}\n",
+			expectedError: "conflicting prow_ignored values in job configs",
+		},
+		{
+			name: "duplicate presets in a single file are rejected",
+			file: `presets:
+- labels:
+    preset-test: "true"
+- labels:
+    preset-test: "true"
+`,
+			expectedError: "duplicated preset 'label:value' pair : preset-test:true",
+		},
+		{
+			name:          "duplicate presets across files are rejected",
+			directory:     map[string]string{"a.yaml": "presets:\n- labels:\n    preset-test: \"true\"\n"},
+			file:          "presets:\n- labels:\n    preset-test: \"true\"\n",
+			expectedError: "duplicated preset 'label:value' pair : preset-test:true",
 		},
 		{
 			name:          "the basename of a file is unique across the paths too",
@@ -3944,7 +4029,11 @@ func TestReadJobConfigsFileAndDirectory(t *testing.T) {
 			writeJobConfigFiles(t, fileDir, map[string]string{"single.yaml": tc.file})
 			file := filepath.Join(fileDir, "single.yaml")
 
-			actual, err := ReadJobConfigs([]string{directory, file})
+			paths := []string{directory, file}
+			if tc.fileFirst {
+				paths = []string{file, directory}
+			}
+			actual, err := ReadJobConfigs(paths)
 
 			var actualError string
 			if err != nil {
@@ -3960,7 +4049,160 @@ func TestReadJobConfigsFileAndDirectory(t *testing.T) {
 			if diff := cmp.Diff(sets.New(tc.expected...), periodicNames(actual.Periodics)); diff != "" {
 				t.Errorf("unexpected jobs (-want +got):\n%s", diff)
 			}
+			if diff := cmp.Diff(tc.expectedDecorateAllJobs, actual.DecorateAllJobs); diff != "" {
+				t.Errorf("unexpected decoration default (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.expectedProwIgnored, actual.ProwIgnored); diff != "" {
+				t.Errorf("unexpected ignored metadata (-want +got):\n%s", diff)
+			}
 		})
+	}
+}
+
+type loadJobConfigSettingsTestCase struct {
+	name                    string
+	prowConfig              string
+	jobConfigs              []string
+	directory               bool
+	strict                  bool
+	expectedDecorateAllJobs bool
+	expectedProwIgnored     *json.RawMessage
+	expectedError           string
+}
+
+func (tc loadJobConfigSettingsTestCase) run(t *testing.T) {
+	const decorationDefaults = `
+plank:
+  default_decoration_config_entries:
+  - repo: "*"
+    config:
+      utility_images:
+        clonerefs: clonerefs:test
+        initupload: initupload:test
+        entrypoint: entrypoint:test
+        sidecar: sidecar:test
+      gcs_configuration:
+        bucket: test-bucket
+        path_strategy: legacy
+        default_org: org
+        default_repo: repo
+      gcs_credentials_secret: credentials
+`
+	prowConfig := filepath.Join(t.TempDir(), "config.yaml")
+	contents := tc.prowConfig + decorationDefaults + validPeriodicJobConfig("opted-out") + "\n  decorate: false\n"
+	if err := os.WriteFile(prowConfig, []byte(contents), 0600); err != nil {
+		t.Fatalf("write prow config: %v", err)
+	}
+	jobConfigDir := t.TempDir()
+	var paths []string
+	for i, settings := range tc.jobConfigs {
+		name := fmt.Sprintf("job-%d", i)
+		file := filepath.Join(jobConfigDir, name+".yaml")
+		contents := settings + validPeriodicJobConfig(name) + "\n      command: [echo]\n"
+		if err := os.WriteFile(file, []byte(contents), 0600); err != nil {
+			t.Fatalf("write job config: %v", err)
+		}
+		paths = append(paths, file)
+	}
+	if tc.directory {
+		paths = []string{jobConfigDir}
+	}
+	load := Load
+	if tc.strict {
+		load = LoadStrict
+	}
+	cfg, err := load(prowConfig, paths, nil, "")
+	var actualError string
+	if err != nil {
+		actualError = err.Error()
+	}
+	if diff := cmp.Diff(tc.expectedError, actualError); diff != "" {
+		t.Fatalf("unexpected error (-want +got):\n%s", diff)
+	}
+	if tc.expectedError != "" {
+		return
+	}
+	if diff := cmp.Diff(tc.expectedDecorateAllJobs, cfg.DecorateAllJobs); diff != "" {
+		t.Errorf("unexpected decoration default (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(tc.expectedProwIgnored, cfg.ProwIgnored); diff != "" {
+		t.Errorf("unexpected ignored metadata (-want +got):\n%s", diff)
+	}
+	if cfg.AllRepos == nil || cfg.ProwYAMLGetter == nil || cfg.ProwYAMLGetterWithDefaults == nil {
+		t.Error("merging job configs discarded runtime config state")
+	}
+	periodics := cfg.AllPeriodics()
+	if len(periodics) != len(tc.jobConfigs)+1 {
+		t.Fatalf("expected %d periodics, got %d", len(tc.jobConfigs)+1, len(periodics))
+	}
+	for _, periodic := range periodics {
+		expectedDecorate := tc.expectedDecorateAllJobs && periodic.Name != "opted-out"
+		if periodic.Decorate == nil || *periodic.Decorate != expectedDecorate {
+			t.Errorf("periodic %s: expected decorate %t, got %v", periodic.Name, expectedDecorate, periodic.Decorate)
+		}
+		if actualDecorated := periodic.DecorationConfig != nil; actualDecorated != expectedDecorate {
+			t.Errorf("periodic %s: expected decoration config present %t, got %t", periodic.Name, expectedDecorate, actualDecorated)
+		}
+	}
+}
+
+func TestLoadJobConfigSettings(t *testing.T) {
+	ignored := json.RawMessage(`{"owner":"test-platform"}`)
+	testCases := []loadJobConfigSettingsTestCase{
+		{
+			name:       "unset settings keep decoration disabled",
+			jobConfigs: []string{"", ""},
+		},
+		{
+			name:                    "single file settings survive the full load",
+			jobConfigs:              []string{"decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                    "first file settings survive later files",
+			jobConfigs:              []string{"decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n", "decorate_all_jobs: false\n"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                    "later file settings are applied globally",
+			jobConfigs:              []string{"decorate_all_jobs: false\n", "decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                    "directory settings survive the full load",
+			jobConfigs:              []string{"decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n", ""},
+			directory:               true,
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                    "main config settings survive merging job configs",
+			prowConfig:              "decorate_all_jobs: true\nprow_ignored: {owner: test-platform}\n",
+			jobConfigs:              []string{"decorate_all_jobs: false\n"},
+			expectedDecorateAllJobs: true,
+			expectedProwIgnored:     &ignored,
+		},
+		{
+			name:                "identical metadata in main and job configs is preserved",
+			prowConfig:          "prow_ignored: {owner: test-platform}\n",
+			jobConfigs:          []string{"prow_ignored: {owner: test-platform}\n"},
+			expectedProwIgnored: &ignored,
+		},
+		{
+			name:          "conflicting metadata in main and job configs is rejected",
+			prowConfig:    "prow_ignored: {owner: test-platform}\n",
+			jobConfigs:    []string{"prow_ignored: {owner: other-team}\n"},
+			expectedError: "conflicting prow_ignored values in job configs",
+		},
+	}
+	for _, tc := range testCases {
+		for _, strict := range []bool{false, true} {
+			tc.strict = strict
+			t.Run(fmt.Sprintf("%s, strict: %t", tc.name, strict), tc.run)
+		}
 	}
 }
 
