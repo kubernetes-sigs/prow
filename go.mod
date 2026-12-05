@@ -5,7 +5,7 @@ go 1.26.9
 require (
 	cloud.google.com/go/auth v0.24.5
 	cloud.google.com/go/cloudbuild v1.36.0
-	cloud.google.com/go/pubsub/v2 v2.7.0
+	cloud.google.com/go/pubsub/v2 v2.9.0
 	cloud.google.com/go/secretmanager v1.24.0
 	cloud.google.com/go/storage v1.71.0
 	github.com/GoogleCloudPlatform/testgrid v0.0.178
