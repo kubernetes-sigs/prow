@@ -38,7 +38,7 @@ import (
 	"sigs.k8s.io/prow/pkg/pod-utils/downwardapi"
 )
 
-var pullCommitRe = regexp.MustCompile(`^[-\.\w]+:\w{40},\d+:(\w{40})$`)
+var pullCommitRe = regexp.MustCompile(`^[-\.\w]+:\w{40}(?:\w{24})?,\d+:(\w{40}(?:\w{24})?)$`)
 
 type prHistoryTemplate struct {
 	Link    string
@@ -71,10 +71,10 @@ type latestCommit []commitData
 func (a latestCommit) Len() int      { return len(a) }
 func (a latestCommit) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
 func (a latestCommit) Less(i, j int) bool {
-	if len(a[i].Hash) != 40 {
+	if !isFullHash(a[i].Hash) {
 		return true
 	}
-	if len(a[j].Hash) != 40 {
+	if !isFullHash(a[j].Hash) {
 		return false
 	}
 	return a[i].latest.Before(a[j].latest)
@@ -85,6 +85,11 @@ type byStarted []buildData
 func (a byStarted) Len() int           { return len(a) }
 func (a byStarted) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
 func (a byStarted) Less(i, j int) bool { return a[i].Started.Before(a[j].Started) }
+
+// isFullHash reports whether hash has the length of a SHA-1 or SHA-256 object name.
+func isFullHash(hash string) bool {
+	return len(hash) == 40 || len(hash) == 64
+}
 
 func githubPRLink(githubHost, org, repo string, pr int) string {
 	return fmt.Sprintf("https://%s/%s/%s/pull/%d", githubHost, org, repo, pr)
@@ -171,7 +176,7 @@ func updateCommitData(commits map[string]*commitData, githubHost, org, repo, has
 			HashPrefix: hash,
 		}
 		commit = commits[hash]
-		if len(hash) == 40 {
+		if isFullHash(hash) {
 			commit.HashPrefix = hash[:7]
 			commit.Link = githubCommitLink(githubHost, org, repo, hash)
 		}

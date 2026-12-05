@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +132,21 @@ func TestUpdateCommitData(t *testing.T) {
 			},
 		},
 		{
+			name:      "new SHA-256 commit",
+			hash:      "0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c",
+			width:     1,
+			buildTime: time.Unix(1543534799, 0),
+			before:    make(map[string]*commitData),
+			after: map[string]*commitData{
+				"0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c": {
+					HashPrefix: "0f9c2e5",
+					MaxWidth:   1,
+					Link:       "https://github.com/kubernetes/test-infra/commit/0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c",
+					latest:     time.Unix(1543534799, 0),
+				},
+			},
+		},
+		{
 			name:   "unknown commit has no link",
 			hash:   "unknown",
 			width:  1,
@@ -169,6 +185,23 @@ func TestUpdateCommitData(t *testing.T) {
 	}
 }
 
+func TestLatestCommitSortsSHA256(t *testing.T) {
+	commits := []commitData{
+		{Hash: strings.Repeat("a", 64), latest: time.Unix(1, 0)},
+		{Hash: "Unknown", latest: time.Unix(4, 0)},
+		{Hash: strings.Repeat("b", 64), latest: time.Unix(3, 0)},
+		{Hash: strings.Repeat("c", 64), latest: time.Unix(2, 0)},
+	}
+	sort.Sort(sort.Reverse(latestCommit(commits)))
+	var got []string
+	for _, c := range commits {
+		got = append(got, c.Hash[:1])
+	}
+	if diff := cmp.Diff([]string{"b", "c", "a", "U"}, got); diff != "" {
+		t.Errorf("unexpected order (-want, +got):\n%s", diff)
+	}
+}
+
 func TestGetPullCommitHash(t *testing.T) {
 	cases := []struct {
 		pull       string
@@ -184,7 +217,15 @@ func TestGetPullCommitHash(t *testing.T) {
 			commitHash: "d1e309d8d10388000a34b1f705fd78c648ea5faa",
 		},
 		{
+			pull:       "main:1f3a5c7e9b0d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a,21354:0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c",
+			commitHash: "0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c",
+		},
+		{
 			pull:   "main:6c1db48d6911675873b25457dbe61adca0d428a0,pullre:4905771e4f06c00385d7b1ac3c6de76f173e0212",
+			expErr: true,
+		},
+		{
+			pull:   "main:1f3a5c7e9b0d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d7f9a2c4e6b8d0f1a,21354:0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4",
 			expErr: true,
 		},
 		{
