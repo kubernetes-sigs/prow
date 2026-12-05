@@ -55,8 +55,8 @@ github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/cloudmock v0
 github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/cloudmock v0.62.0/go.mod h1:ifhe5teRNcbxg9p353DhOkOgczzL/IBLYFqT1cm1zpM=
 github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.62.0 h1:aPMa5qZU9dp4fU34o+jQgVIPFIOi20oxYg8TLigmZLg=
 github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.62.0/go.mod h1:sg6Wqbl0BKKZ5zKnQj2q0qic/3ziF894SCx1LpbX37Y=
-github.com/GoogleCloudPlatform/testgrid v0.0.178 h1:Zh+Xq9nsh7MmGkjDDHlee/XdBwvsPkv7tGHL3p3l19M=
-github.com/GoogleCloudPlatform/testgrid v0.0.178/go.mod h1:tQt2AsfMywx9Mv6THtJi1rYINCESlRA9bwNdwdpjnwQ=
+github.com/GoogleCloudPlatform/testgrid v0.0.179 h1:Tw1dN64pM9B6oTRxtNHa2ErXpSOLW6N3hsMWWezI/7E=
+github.com/GoogleCloudPlatform/testgrid v0.0.179/go.mod h1:tQt2AsfMywx9Mv6THtJi1rYINCESlRA9bwNdwdpjnwQ=
 github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/Microsoft/go-winio v0.5.2/go.mod h1:WpS1mjBmmwHBEWmogvA2mj8546UReBk4v8QkMxJ6pZY=
