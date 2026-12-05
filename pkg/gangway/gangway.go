@@ -602,8 +602,8 @@ func (gitRefs *Refs) Validate() error {
 }
 
 func (pull *Pull) Validate() error {
-	// Commit SHA must be a 40-character hex string.
-	var validSha = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	// Commit SHA must be a 40-character (SHA-1) or 64-character (SHA-256) hex string.
+	var validSha = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 	if !validSha.MatchString(pull.Sha) {
 		return fmt.Errorf("pull: invalid SHA: %q", pull.Sha)
 	}
