@@ -69,6 +69,24 @@ Under the hood, a query constructed from the fields follows rules described in
 https://help.github.com/articles/searching-issues-and-pull-requests/.
 Therefore every query is just a structured definition of a standard GitHub
 search query which can be used to list mergeable PRs.
+
+The sync controller batches up to five independent `ISSUE` searches as aliased
+fields in one GraphQL request. Each search keeps its original query text and
+pagination cursor; completed searches are skipped on later pages. With GitHub Apps
+authentication, each batch is limited to one organization's installation.
+
+Batches allow up to 4,096 bytes of query text and share the ordinary search page
+budget across active fields. This reduces HTTP requests; the number of logical
+searches stays the same, and GraphQL point savings depend on the results.
+Single queries, status updates, and merge-blocker searches use the same `ISSUE`
+search type through their existing request paths.
+
+If a batch fails, is unsupported by the GitHub server, or any field matches more
+than GitHub's 1,000-result limit, Tide retries the original queries separately.
+Fallback searches run sequentially within the same `max_query_concurrency` slot.
+In sync-controller metrics, the `query_id` label identifies the batch using
+comma-separated indices from `tide.queries`.
+
 The field to search token correspondence is based on the following mapping:
 
 * `orgs` -> `org:kubernetes`

@@ -836,11 +836,6 @@ func (f *fgc) GetRef(o, r, ref string) (string, error) {
 }
 
 func (f *fgc) QueryWithGitHubAppsSupport(ctx context.Context, q any, vars map[string]any, org string) error {
-	sq, ok := q.(*searchQuery)
-	if !ok {
-		return errors.New("unexpected query type")
-	}
-
 	f.lock.Lock()
 	f.queryCalls++
 	f.inFlightQueries++
@@ -857,13 +852,25 @@ func (f *fgc) QueryWithGitHubAppsSupport(ctx context.Context, q any, vars map[st
 		f.inFlightQueries--
 		f.lock.Unlock()
 	}()
-	for _, pr := range f.prs[org] {
-		sq.Search.Nodes = append(
-			sq.Search.Nodes,
-			struct {
-				PullRequest PullRequest `graphql:"... on PullRequest"`
-			}{PullRequest: pr},
-		)
+	switch sq := q.(type) {
+	case *searchQuery:
+		for _, pr := range f.prs[org] {
+			sq.Search.Nodes = append(sq.Search.Nodes, PRNode{PullRequest: pr})
+		}
+	case *batchSearchQuery:
+		results := []*searchResult{nil, nil, nil, nil, nil}
+		for i := range results {
+			if vars[fmt.Sprintf("active%d", i)] != githubql.Boolean(true) {
+				continue
+			}
+			results[i] = &searchResult{}
+			for _, pr := range f.prs[org] {
+				results[i].Nodes = append(results[i].Nodes, PRNode{PullRequest: pr})
+			}
+		}
+		sq.Search0, sq.Search1, sq.Search2, sq.Search3, sq.Search4 = results[0], results[1], results[2], results[3], results[4]
+	default:
+		return errors.New("unexpected query type")
 	}
 	return nil
 }
