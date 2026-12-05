@@ -2077,7 +2077,8 @@ func (c *Config) mergeJobConfig(jc JobConfig) error {
 
 // mergeJobConfigs combines jobs and presets and rejects duplicate preset labels.
 // Any input can enable decoration by default for the combined config. Ignored
-// metadata is opaque, so multiple inputs may provide it only if they agree.
+// metadata is opaque and may differ between inputs, in which case the first
+// value is kept.
 func mergeJobConfigs(a, b JobConfig) (JobConfig, error) {
 	// Merge everything.
 	// *** Presets ***
@@ -2114,15 +2115,9 @@ func mergeJobConfigs(a, b JobConfig) (JobConfig, error) {
 	}
 
 	c.DecorateAllJobs = a.DecorateAllJobs || b.DecorateAllJobs
-	switch {
-	case a.ProwIgnored == nil:
+	c.ProwIgnored = a.ProwIgnored
+	if c.ProwIgnored == nil {
 		c.ProwIgnored = b.ProwIgnored
-	case b.ProwIgnored == nil:
-		c.ProwIgnored = a.ProwIgnored
-	case bytes.Equal(*a.ProwIgnored, *b.ProwIgnored):
-		c.ProwIgnored = a.ProwIgnored
-	default:
-		return JobConfig{}, errors.New("conflicting prow_ignored values in job configs")
 	}
 	return c, nil
 }
