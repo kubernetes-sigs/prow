@@ -8,7 +8,7 @@ require (
 	cloud.google.com/go/pubsub/v2 v2.9.0
 	cloud.google.com/go/secretmanager v1.24.0
 	cloud.google.com/go/storage v1.71.0
-	github.com/GoogleCloudPlatform/testgrid v0.0.178
+	github.com/GoogleCloudPlatform/testgrid v0.0.179
 	github.com/NYTimes/gziphandler v1.1.1
 	github.com/andygrunwald/go-gerrit v1.2.0
 	github.com/andygrunwald/go-jira v1.17.0
