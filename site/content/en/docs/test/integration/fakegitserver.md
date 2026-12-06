@@ -56,6 +56,9 @@ Notice how the server responds with a `git log` output of the just-created repo
 to ease debugging in case repos are not created the way you expect them to be
 created.
 
+Repos use the SHA-1 object format by default. Add `"object_format": "sha256"`
+to the payload to create a SHA-256 repo instead.
+
 During integration tests, each test creates repo(s) using the `/setup-repo`
 endpoint as above. Care must be taken to not reuse the same repository name, as
 the test cases (e.g., the test cases in `TestClonerefs`) all run in parallel and
