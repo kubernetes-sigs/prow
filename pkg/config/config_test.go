@@ -9457,6 +9457,16 @@ func TestContextDescriptionWithBaseShaRoundTripping(t *testing.T) {
 			shaIn:       "abc",
 			expectedSha: "",
 		},
+		{
+			name:        "Valid SHA-256 is returned",
+			shaIn:       "0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c",
+			expectedSha: "0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c",
+		},
+		{
+			name:        "sha of another length is not returned",
+			shaIn:       "0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4",
+			expectedSha: "",
+		},
 	}
 
 	for _, tc := range testCases {

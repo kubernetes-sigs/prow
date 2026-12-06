@@ -3565,15 +3565,19 @@ func ContextDescriptionWithBaseSha(humanReadable, baseSHA string) string {
 // valid sha was found.
 func BaseSHAFromContextDescription(description string) string {
 	split := strings.Split(description, contextDescriptionBaseSHADelimiter)
-	// SHA1s are always 40 digits long.
-	if len(split) != 2 || len(split[1]) != 40 {
+	if len(split) != 2 || !isFullSHA(split[1]) {
 		// Fallback to deprecated one if available.
-		if split = strings.Split(description, contextDescriptionBaseSHADelimiterDeprecated); len(split) == 2 && len(split[1]) == 40 {
+		if split = strings.Split(description, contextDescriptionBaseSHADelimiterDeprecated); len(split) == 2 && isFullSHA(split[1]) {
 			return split[1]
 		}
 		return ""
 	}
 	return split[1]
+}
+
+// isFullSHA reports whether s has the length of a SHA-1 or SHA-256 object name.
+func isFullSHA(s string) bool {
+	return len(s) == 40 || len(s) == 64
 }
 
 const (
