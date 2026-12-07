@@ -20,6 +20,8 @@ import (
 	"context"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	prowv1 "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
 	"sigs.k8s.io/prow/pkg/config"
 )
@@ -38,11 +40,29 @@ type Interface interface {
 // Get gets a scheduling strategy in accordance to configuration. It defaults
 // to Passthrough strategy if none has been configured.
 func Get(cfg *config.Config, log *logrus.Entry) Interface {
+	return Factory{}.Get(cfg, log)
+}
+
+// Factory supplies dependencies to the selected scheduling strategy.
+type Factory struct {
+	FallbackReader client.Reader
+}
+
+// Get selects the scheduling strategy and configures it for the current Prow configuration.
+func (f Factory) Get(cfg *config.Config, log *logrus.Entry) Interface {
 	if cfg.Scheduler.Failover != nil {
 		return NewFailover(*cfg.Scheduler.Failover)
 	}
-	if cfg.Scheduler.External != nil {
-		return NewExternal(*cfg.Scheduler.External, log)
+	if external := cfg.Scheduler.External; external != nil {
+		selected := NewExternal(*external, log)
+		if external.FallbackConfigMap != "" {
+			selected.fallbackReader = f.FallbackReader
+			selected.fallbackKey = types.NamespacedName{
+				Namespace: cfg.ProwJobNamespace,
+				Name:      external.FallbackConfigMap,
+			}
+		}
+		return selected
 	}
 	return &Passthrough{}
 }
