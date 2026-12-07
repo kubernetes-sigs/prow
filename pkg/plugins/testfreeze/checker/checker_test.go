@@ -54,7 +54,7 @@ func TestInTestFreeze(t *testing.T) {
 		assert  func(*Result, error)
 	}{
 		{
-			name: "success no test freeze",
+			name: "unused preset does not trigger code freeze",
 			prepare: func(mock *checkerfakes.FakeChecker) {
 				mock.ListRefsReturns([]*plumbing.Reference{
 					tag("wrong"),       // unable to parse this tag, but don't error
@@ -66,12 +66,16 @@ func TestInTestFreeze(t *testing.T) {
 					releaseBranch("1.22"),
 					tag("1.22.0"),
 				}, nil)
-				prowConfig := &ProwConfig{}
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(prowConfig, nil)
+				mock.ReadAllBodyReturns([]byte(`tide:
+  query_presets:
+  - name: unused
+    excludedBranches: [release-1.24]
+  queries:
+  - repos: [kubernetes/kubernetes]
+`), nil)
 			},
 			assert: func(res *Result, err error) {
 				assert.False(t, res.InCodeFreeze)
@@ -83,7 +87,7 @@ func TestInTestFreeze(t *testing.T) {
 			},
 		},
 		{
-			name: "success code freeze for next release before branch creation",
+			name: "preset triggers code freeze for next release before branch creation",
 			prepare: func(mock *checkerfakes.FakeChecker) {
 				mock.ListRefsReturns([]*plumbing.Reference{
 					releaseBranch("1.35"),
@@ -91,21 +95,18 @@ func TestInTestFreeze(t *testing.T) {
 					releaseBranch("1.34"),
 					tag("1.34.0"),
 				}, nil)
-				prowConfig := &ProwConfig{}
-				prowConfig.Tide.Queries = []struct {
-					Repos            []string `yaml:"repos"`
-					ExcludedBranches []string `yaml:"excludedBranches"`
-				}{
-					{
-						Repos:            []string{"kubernetes/kubernetes"},
-						ExcludedBranches: []string{"master", "release-1.36"},
-					},
-				}
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(prowConfig, nil)
+				mock.ReadAllBodyReturns([]byte(`tide:
+  query_presets:
+  - name: code-freeze
+    excludedBranches: [release-1.36]
+  queries:
+  - repos: [kubernetes/kubernetes]
+    excludedBranches: [master]
+    presets: [code-freeze]
+`), nil)
 			},
 			assert: func(res *Result, err error) {
 				assert.True(t, res.InCodeFreeze)
@@ -219,21 +220,14 @@ func TestInCodeFreeze(t *testing.T) {
 			name:   "success branch is excluded (code freeze active)",
 			branch: "release-1.34",
 			prepare: func(mock *checkerfakes.FakeChecker) {
-				prowConfig := &ProwConfig{}
-				prowConfig.Tide.Queries = []struct {
-					Repos            []string `yaml:"repos"`
-					ExcludedBranches []string `yaml:"excludedBranches"`
-				}{
-					{
-						Repos:            []string{"kubernetes/kubernetes"},
-						ExcludedBranches: []string{"release-1.34"},
-					},
-				}
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(prowConfig, nil)
+				mock.ReadAllBodyReturns([]byte(`tide:
+  queries:
+  - repos: [kubernetes/kubernetes]
+    excludedBranches: [release-1.34]
+`), nil)
 			},
 			assert: func(inCodeFreeze bool, err error) {
 				assert.True(t, inCodeFreeze)
@@ -244,21 +238,14 @@ func TestInCodeFreeze(t *testing.T) {
 			name:   "success branch not excluded (code freeze not active)",
 			branch: "release-1.34",
 			prepare: func(mock *checkerfakes.FakeChecker) {
-				prowConfig := &ProwConfig{}
-				prowConfig.Tide.Queries = []struct {
-					Repos            []string `yaml:"repos"`
-					ExcludedBranches []string `yaml:"excludedBranches"`
-				}{
-					{
-						Repos:            []string{"kubernetes/kubernetes"},
-						ExcludedBranches: []string{"release-1.33"},
-					},
-				}
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(prowConfig, nil)
+				mock.ReadAllBodyReturns([]byte(`tide:
+  queries:
+  - repos: [kubernetes/kubernetes]
+    excludedBranches: [release-1.33]
+`), nil)
 			},
 			assert: func(inCodeFreeze bool, err error) {
 				assert.False(t, inCodeFreeze)
@@ -269,25 +256,16 @@ func TestInCodeFreeze(t *testing.T) {
 			name:   "success multiple queries, branch excluded in one",
 			branch: "release-1.34",
 			prepare: func(mock *checkerfakes.FakeChecker) {
-				prowConfig := &ProwConfig{}
-				prowConfig.Tide.Queries = []struct {
-					Repos            []string `yaml:"repos"`
-					ExcludedBranches []string `yaml:"excludedBranches"`
-				}{
-					{
-						Repos:            []string{"kubernetes/test-infra"},
-						ExcludedBranches: []string{"release-1.34"},
-					},
-					{
-						Repos:            []string{"kubernetes/kubernetes"},
-						ExcludedBranches: []string{"release-1.34"},
-					},
-				}
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(prowConfig, nil)
+				mock.ReadAllBodyReturns([]byte(`tide:
+  queries:
+  - repos: [kubernetes/test-infra]
+    excludedBranches: [release-1.34]
+  - repos: [kubernetes/kubernetes]
+    excludedBranches: [release-1.34]
+`), nil)
 			},
 			assert: func(inCodeFreeze bool, err error) {
 				assert.True(t, inCodeFreeze)
@@ -298,25 +276,16 @@ func TestInCodeFreeze(t *testing.T) {
 			name:   "success branch excluded for different repo only",
 			branch: "release-1.34",
 			prepare: func(mock *checkerfakes.FakeChecker) {
-				prowConfig := &ProwConfig{}
-				prowConfig.Tide.Queries = []struct {
-					Repos            []string `yaml:"repos"`
-					ExcludedBranches []string `yaml:"excludedBranches"`
-				}{
-					{
-						Repos:            []string{"kubernetes/test-infra"},
-						ExcludedBranches: []string{"release-1.34"},
-					},
-					{
-						Repos:            []string{"kubernetes/kubernetes"},
-						ExcludedBranches: []string{"release-1.33"},
-					},
-				}
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(prowConfig, nil)
+				mock.ReadAllBodyReturns([]byte(`tide:
+  queries:
+  - repos: [kubernetes/test-infra]
+    excludedBranches: [release-1.34]
+  - repos: [kubernetes/kubernetes]
+    excludedBranches: [release-1.33]
+`), nil)
 			},
 			assert: func(inCodeFreeze bool, err error) {
 				assert.False(t, inCodeFreeze)
@@ -327,12 +296,10 @@ func TestInCodeFreeze(t *testing.T) {
 			name:   "success empty tide queries",
 			branch: "release-1.34",
 			prepare: func(mock *checkerfakes.FakeChecker) {
-				prowConfig := &ProwConfig{}
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(prowConfig, nil)
+				mock.ReadAllBodyReturns(nil, nil)
 			},
 			assert: func(inCodeFreeze bool, err error) {
 				assert.False(t, inCodeFreeze)
@@ -367,36 +334,37 @@ func TestInCodeFreeze(t *testing.T) {
 			},
 		},
 		{
-			name:   "error on UnmarshalProwConfig",
+			name:   "error on invalid YAML",
 			branch: "release-1.34",
 			prepare: func(mock *checkerfakes.FakeChecker) {
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				mock.UnmarshalProwConfigReturns(nil, errTest)
+				mock.ReadAllBodyReturns([]byte("tide: ["), nil)
 			},
 			assert: func(inCodeFreeze bool, err error) {
 				assert.False(t, inCodeFreeze)
 				assert.NotNil(t, err)
-				assert.Contains(t, err.Error(), "unmarshal prow config")
+				assert.Contains(t, err.Error(), "parse Tide queries")
 			},
 		},
 		{
-			name:   "error on type assertion",
+			name:   "error on unresolved preset",
 			branch: "release-1.34",
 			prepare: func(mock *checkerfakes.FakeChecker) {
 				mock.HttpGetReturns(&http.Response{
 					Body: io.NopCloser(strings.NewReader("")),
 				}, nil)
-				mock.ReadAllBodyReturns([]byte{}, nil)
-				// Return a string instead of *ProwConfig
-				mock.UnmarshalProwConfigReturns("wrong type", nil)
+				mock.ReadAllBodyReturns([]byte(`tide:
+  queries:
+  - repos: [kubernetes/kubernetes]
+    presets: [missing]
+`), nil)
 			},
 			assert: func(inCodeFreeze bool, err error) {
 				assert.False(t, inCodeFreeze)
 				assert.NotNil(t, err)
-				assert.Contains(t, err.Error(), "failed to type assert prow config")
+				assert.Contains(t, err.Error(), "unknown preset")
 			},
 		},
 	} {

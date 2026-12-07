@@ -32,9 +32,9 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	gitmemory "github.com/go-git/go-git/v5/storage/memory"
 	"github.com/sirupsen/logrus"
-	"go.yaml.in/yaml/v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
+	"sigs.k8s.io/prow/pkg/config"
 )
 
 const (
@@ -44,16 +44,6 @@ const (
 	unknownTime    = "unknown"
 	kubernetesRepo = "kubernetes/kubernetes"
 )
-
-// ProwConfig represents a simplified Prow configuration.
-type ProwConfig struct {
-	Tide struct {
-		Queries []struct {
-			Repos            []string `yaml:"repos"`
-			ExcludedBranches []string `yaml:"excludedBranches"`
-		} `yaml:"queries"`
-	} `yaml:"tide"`
-}
 
 // Checker is the main structure of checking if we're in Test Freeze.
 type Checker struct {
@@ -88,7 +78,6 @@ type checker interface {
 	CloseBody(*http.Response) error
 	ReadAllBody(*http.Response) ([]byte, error)
 	UnmarshalProwJobs([]byte) (*v1.ProwJobList, error)
-	UnmarshalProwConfig([]byte) (any, error)
 }
 
 type defaultChecker struct{}
@@ -101,8 +90,8 @@ func New(log *logrus.Entry) *Checker {
 	}
 }
 
-// fetchProwConfig fetches and parses the Prow Tide configuration.
-func (c *Checker) fetchProwConfig() (*ProwConfig, error) {
+// fetchTideQueries reads the Tide queries from the main Kubernetes Prow config.
+func (c *Checker) fetchTideQueries() (config.TideQueries, error) {
 	resp, err := c.checker.HttpGet(prowConfigURL)
 	if err != nil {
 		return nil, fmt.Errorf("get prow config: %w", err)
@@ -114,23 +103,18 @@ func (c *Checker) fetchProwConfig() (*ProwConfig, error) {
 		return nil, fmt.Errorf("read response body: %w", err)
 	}
 
-	configInterface, err := c.checker.UnmarshalProwConfig(body)
+	queries, err := config.ParseTideQueries(body)
 	if err != nil {
-		return nil, fmt.Errorf("unmarshal prow config: %w", err)
+		return nil, fmt.Errorf("parse Tide queries: %w", err)
 	}
 
-	prowConfig, ok := configInterface.(*ProwConfig)
-	if !ok {
-		return nil, errors.New("failed to type assert prow config")
-	}
-
-	return prowConfig, nil
+	return queries, nil
 }
 
 // branchExcludedFromTide checks if the given branch is excluded in the
 // Prow Tide configuration for kubernetes/kubernetes.
-func branchExcludedFromTide(config *ProwConfig, branch string) bool {
-	for _, query := range config.Tide.Queries {
+func branchExcludedFromTide(queries config.TideQueries, branch string) bool {
+	for _, query := range queries {
 		for _, repo := range query.Repos {
 			if repo == kubernetesRepo {
 				if slices.Contains(query.ExcludedBranches, branch) {
@@ -146,12 +130,12 @@ func branchExcludedFromTide(config *ProwConfig, branch string) bool {
 // inCodeFreeze checks if the given branch is excluded in the Prow Tide configuration,
 // which indicates Code Freeze is active.
 func (c *Checker) inCodeFreeze(branch string) (bool, error) {
-	config, err := c.fetchProwConfig()
+	queries, err := c.fetchTideQueries()
 	if err != nil {
 		return false, err
 	}
 
-	return branchExcludedFromTide(config, branch), nil
+	return branchExcludedFromTide(queries, branch), nil
 }
 
 // InTestFreeze returns if we're in Test Freeze:
@@ -218,7 +202,7 @@ func (c *Checker) InTestFreeze() (*Result, error) {
 			// Found the latest minor version on the latest release branch,
 			// which means we're not in Test Freeze.
 			if latestSemver.EQ(parsed) {
-				config, err := c.fetchProwConfig()
+				queries, err := c.fetchTideQueries()
 				if err != nil {
 					c.log.WithError(err).Error("Unable to fetch Prow config for Code Freeze check.")
 					return &Result{
@@ -228,7 +212,7 @@ func (c *Checker) InTestFreeze() (*Result, error) {
 					}, nil
 				}
 
-				inCodeFreeze := branchExcludedFromTide(config, latestBranch)
+				inCodeFreeze := branchExcludedFromTide(queries, latestBranch)
 
 				// If the current release branch is not in code freeze,
 				// check if the next release is. This covers the window
@@ -237,7 +221,7 @@ func (c *Checker) InTestFreeze() (*Result, error) {
 				if !inCodeFreeze {
 					nextBranch := fmt.Sprintf("release-%d.%d", latestSemver.Major, latestSemver.Minor+1)
 					nextTag := fmt.Sprintf("v%d.%d.0", latestSemver.Major, latestSemver.Minor+1)
-					if branchExcludedFromTide(config, nextBranch) {
+					if branchExcludedFromTide(queries, nextBranch) {
 						return &Result{
 							InCodeFreeze: true,
 							InTestFreeze: false,
@@ -269,11 +253,11 @@ func (c *Checker) InTestFreeze() (*Result, error) {
 	// we're in Test Freeze.
 	// Check if we're also in Code Freeze
 	var inCodeFreeze bool
-	config, err := c.fetchProwConfig()
+	queries, err := c.fetchTideQueries()
 	if err != nil {
 		c.log.WithError(err).Error("Unable to fetch Prow config for Code Freeze check.")
 	} else {
-		inCodeFreeze = branchExcludedFromTide(config, latestBranch)
+		inCodeFreeze = branchExcludedFromTide(queries, latestBranch)
 	}
 
 	return &Result{
@@ -333,12 +317,4 @@ func (*defaultChecker) UnmarshalProwJobs(data []byte) (*v1.ProwJobList, error) {
 		return nil, err
 	}
 	return prowJobs, nil
-}
-
-func (*defaultChecker) UnmarshalProwConfig(data []byte) (any, error) {
-	prowConfig := &ProwConfig{}
-	if err := yaml.Unmarshal(data, prowConfig); err != nil {
-		return nil, err
-	}
-	return prowConfig, nil
 }
