@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -101,82 +100,19 @@ func (gi *GitHubProvider) blockers() (blockers.Blockers, error) {
 
 // Query gets all open PRs based on tide configuration.
 func (gi *GitHubProvider) Query() (map[string]CodeReviewCommon, error) {
-	const controller = "sync"
-	var lock sync.Mutex
-	prs := make(map[string]CodeReviewCommon)
-	var errs []error
-	var shards queryShardCounts
-
-	// Use the group only to limit concurrency; errors are collected in errs.
-	g := new(errgroup.Group)
-	if limit := gi.cfg().Tide.MaxQueryConcurrency; limit > 0 {
-		g.SetLimit(limit)
+	cfg := gi.cfg()
+	run := queryRun{provider: gi, prs: make(map[string]CodeReviewCommon)}
+	group := new(errgroup.Group)
+	if cfg.Tide.MaxQueryConcurrency > 0 {
+		group.SetLimit(cfg.Tide.MaxQueryConcurrency)
 	}
-
-	for i, query := range gi.cfg().Tide.Queries {
-
-		// Use org-sharded queries only when GitHub apps auth is in use
-		var queries map[string]string
-		if gi.usesGitHubAppsAuth {
-			queries = query.OrgQueries()
-		} else {
-			queries = map[string]string{"": query.Query()}
-		}
-
-		for org, q := range queries {
-			org, q, i := org, q, i
-			g.Go(func() error {
-				start := time.Now()
-				results, err := gi.search(gi.ghc.QueryWithGitHubAppsSupport, gi.logger, q, time.Time{}, time.Now(), org)
-				duration := time.Since(start)
-				result := queryResult(err, len(results))
-				queryID := strconv.Itoa(i)
-				// Preserve the existing counter's success/error labels, including
-				// counting searches with partial results as errors.
-				resultString := "success"
-				if err != nil {
-					resultString = "error"
-				}
-				tideMetrics.queryResults.WithLabelValues(queryID, org, resultString).Inc()
-				tideMetrics.queryDuration.WithLabelValues(controller, result).Observe(duration.Seconds())
-				tideMetrics.queryPRsReturned.WithLabelValues(controller).Observe(float64(len(results)))
-				if err != nil {
-					tideMetrics.queryErrors.WithLabelValues(controller, queryID, org, classifyQueryError(err)).Inc()
-				}
-				if result == "partial" {
-					tideMetrics.queryPartialResults.WithLabelValues(controller, queryID, org).Inc()
-				}
-
-				lock.Lock()
-				defer lock.Unlock()
-				shards.add(result)
-				if err != nil && len(results) == 0 {
-					gi.logger.WithField("query", q).WithField("org", org).WithError(err).Warn("Failed to execute query.")
-					errs = append(errs, fmt.Errorf("query %d, err: %w", i, err))
-					return nil
-				}
-				if err != nil {
-					gi.logger.WithError(err).WithField("query", q).WithField("org", org).Warning("found partial results")
-				}
-
-				for _, pr := range results {
-					crc := CodeReviewCommonFromPullRequest(&pr)
-					// The search index can lag behind a merge and still match "state:open".
-					if pr.Merged {
-						gi.logger.WithFields(crc.logFields()).Warn("Search returned an already merged PR, ignoring it.")
-						tideMetrics.searchMerged.WithLabelValues(crc.Org, crc.Repo).Inc()
-						continue
-					}
-					prs[prKey(crc)] = *crc
-				}
-				return nil
-			})
-		}
+	for _, queries := range groupSearchQueries(cfg.Tide.Queries, gi.usesGitHubAppsAuth) {
+		worker := queryWorker{run: &run, group: queries}
+		group.Go(worker.execute)
 	}
-	_ = g.Wait()
-	shards.report(controller)
-
-	return prs, utilerrors.NewAggregate(errs)
+	_ = group.Wait()
+	run.shards.report("sync")
+	return run.prs, utilerrors.NewAggregate(run.errs)
 }
 
 type queryShardCounts struct {
