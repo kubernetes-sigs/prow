@@ -415,7 +415,10 @@ func TestReconcile(t *testing.T) {
 					BuildID: pipelineID,
 				},
 			},
-			expectedJob: noJobChange,
+			expectedJob: func(pj prowjobv1.ProwJob, _ pipelinev1.PipelineRun) prowjobv1.ProwJob {
+				pj.Status.CompletionTime = &now
+				return pj
+			},
 		},
 		{
 			name: "delete pipeline run after deleting prowjob",

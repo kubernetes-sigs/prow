@@ -521,6 +521,15 @@ func reconcile(c reconciler, key string) error {
 				return fmt.Errorf("failed to cancel pipelineRun: %w", err)
 			}
 		}
+		// Mark the job as done so sinker can clean it up. Without this,
+		// an aborted job never gets a completion time and is never removed.
+		if newpj.Status.CompletionTime.IsZero() {
+			now := c.now()
+			newpj.Status.CompletionTime = &now
+			if _, err = c.patchProwJob(pj, newpj); err != nil {
+				return fmt.Errorf("failed to mark aborted prowjob done: %w", err)
+			}
+		}
 		return nil
 	case wantPipelineRun && !pj.Spec.HasPipelineRunSpec():
 		return fmt.Errorf("nil PipelineRunSpec in ProwJob/%s", key)
