@@ -1083,6 +1083,20 @@ type Horologium struct {
 	// TickInterval is the interval in which we check if new jobs need to be
 	// created. Defaults to one minute.
 	TickInterval *metav1.Duration `json:"tick_interval,omitempty"`
+	// SpreadIntervalPeriodics gives each `interval` periodic a stable
+	// wall-clock slot instead of a relative one: it runs at `k*interval +
+	// phase` counted from the Unix epoch, where `phase` is derived from a hash
+	// of the job name. A weekly job therefore acquires a fixed weekday and
+	// time of day and keeps it, as if it had been given a cron expression that
+	// nobody had to write. It does not change how often a job runs.
+	//
+	// By default an `interval` periodic is scheduled relative to the start of
+	// its own previous run, so jobs that ever start together stay together
+	// forever and the whole population drifts as one. A stable per-job phase
+	// means a herd spreads out by itself after one interval and never re-forms.
+	//
+	// Defaults to false, which preserves the historical behaviour.
+	SpreadIntervalPeriodics bool `json:"spread_interval_periodics,omitempty"`
 }
 
 // JenkinsOperator is config for the jenkins-operator controller.
