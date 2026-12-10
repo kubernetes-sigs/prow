@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,5 +148,126 @@ func TestExternalSchedule(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type fallbackScheduleCase struct {
+	name       string
+	status     int
+	body       string
+	pool       []string
+	want       []string
+	wantCached bool
+}
+
+func TestExternalConfigMapFallback(t *testing.T) {
+	tests := []fallbackScheduleCase{
+		{
+			name:       "dispatcher takes precedence",
+			status:     http.StatusOK,
+			body:       `{"cluster":"dispatcher-cluster","source":"dispatcher"}`,
+			pool:       []string{"build-a", "build-b"},
+			want:       []string{"dispatcher-cluster"},
+			wantCached: true,
+		},
+		{
+			name:   "unknown job draws from the pool",
+			status: http.StatusNotFound,
+			pool:   []string{"build-a", "build-b"},
+			want:   []string{"build-a", "build-b"},
+		},
+		{
+			name:   "empty assignment uses the sole pool member",
+			status: http.StatusOK,
+			body:   `{"cluster":""}`,
+			pool:   []string{"build-a"},
+			want:   []string{"build-a"},
+		},
+		{
+			name:   "malformed response uses the pool",
+			status: http.StatusOK,
+			body:   `{"cluster":`,
+			pool:   []string{"build-a"},
+			want:   []string{"build-a"},
+		},
+		{
+			name:   "no usable pool uses the job cluster",
+			status: http.StatusServiceUnavailable,
+			want:   []string{"job-cluster"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, test.run)
+	}
+}
+
+func (test fallbackScheduleCase) run(t *testing.T) {
+	server := httptest.NewServer(test)
+	defer server.Close()
+	cfg := fallbackTestConfig()
+	cfg.Scheduler.External.URL = server.URL
+	reader := &countingFallbackReader{Reader: fallbackTestClient(t, cfg, test.pool)}
+	factory := Factory{FallbackReader: reader}
+	external := factory.Get(cfg, logrus.NewEntry(logrus.New())).(*External)
+	pj := &prowv1.ProwJob{Spec: prowv1.ProwJobSpec{
+		Job:     "test-job",
+		Cluster: "job-cluster",
+		Agent:   prowv1.KubernetesAgent,
+	}}
+
+	result, err := external.Schedule(t.Context(), pj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(test.want, result.Cluster) {
+		t.Fatalf("got cluster %q, want one of %v", result.Cluster, test.want)
+	}
+	if _, cached := external.cache[pj.Spec.Job]; cached != test.wantCached {
+		t.Fatalf("cached = %t, want %t", cached, test.wantCached)
+	}
+	wantReads := 1
+	if test.wantCached {
+		wantReads = 0
+	}
+	if reader.reads != wantReads {
+		t.Fatalf("ConfigMap reads = %d, want %d", reader.reads, wantReads)
+	}
+}
+
+func (test fallbackScheduleCase) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(test.status)
+	_, _ = w.Write([]byte(test.body))
+}
+
+type recoveringDispatcher struct {
+	ready atomic.Bool
+}
+
+func (d *recoveringDispatcher) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	if !d.ready.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	_, _ = w.Write([]byte(`{"cluster":"recovered-cluster"}`))
+}
+
+func TestExternalSchedulingRecoversAfterFallback(t *testing.T) {
+	dispatcher := &recoveringDispatcher{}
+	server := httptest.NewServer(dispatcher)
+	defer server.Close()
+	cfg := fallbackTestConfig()
+	cfg.Scheduler.External.URL = server.URL
+	factory := Factory{FallbackReader: fallbackTestClient(t, cfg, []string{"fallback-cluster"})}
+	external := factory.Get(cfg, logrus.NewEntry(logrus.New()))
+	pj := &prowv1.ProwJob{Spec: prowv1.ProwJobSpec{Job: "test-job", Agent: prowv1.KubernetesAgent}}
+
+	result, err := external.Schedule(t.Context(), pj)
+	if err != nil || result.Cluster != "fallback-cluster" {
+		t.Fatalf("during outage got (%+v, %v), want fallback-cluster", result, err)
+	}
+	dispatcher.ready.Store(true)
+	result, err = external.Schedule(t.Context(), pj)
+	if err != nil || result.Cluster != "recovered-cluster" {
+		t.Fatalf("after recovery got (%+v, %v), want recovered-cluster", result, err)
 	}
 }

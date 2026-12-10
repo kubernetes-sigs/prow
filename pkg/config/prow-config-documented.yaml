@@ -1438,6 +1438,9 @@ scheduler:
             cleanup_interval: 0s
             # EntryTimeoutInterval is the interval to consider an entry in the cache
             entry_timeout_interval: 0s
+        # FallbackConfigMap names a ConfigMap in prowjob_namespace with a clusters.yaml list
+        # of cluster aliases to use when the external scheduler has no assignment.
+        fallback_config_map: ' '
         # URL is the URL of the REST API to query for the cluster assigned to prowjob
         url: ' '
     # Scheduling strategies
