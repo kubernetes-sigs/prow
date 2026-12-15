@@ -59,6 +59,7 @@ type githubClient interface {
 	CreateStatus(string, string, string, github.Status) error
 	GetCombinedStatus(org, repo, ref string) (*github.CombinedStatus, error)
 	ListCheckRuns(org, repo, ref string) (*github.CheckRunList, error)
+	GetPullRequest(org, repo string, number int) (*github.PullRequest, error)
 	GetPullRequestChanges(org, repo string, number int) ([]github.PullRequestChange, error)
 	GetRef(string, string, string) (string, error)
 	GetRepo(owner, name string) (github.FullRepo, error)
@@ -1439,6 +1440,8 @@ type mergeErr struct {
 	userFacing     bool // include message in Tide history for PR authors
 	operatorFacing bool // surface through error-level logs and poolErrors metric
 }
+
+func (me *mergeErr) Error() string { return me.err.Error() }
 
 // mergeFailure aggregates categorized merge errors with audience-aware
 // reporting. Error() returns the full message. historyMessage() returns

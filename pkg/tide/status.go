@@ -115,6 +115,32 @@ func (sc *statusController) shutdown() {
 	<-sc.shutDown
 }
 
+func queryMatchesBranch(q *config.TideQuery, branch string) bool {
+	return !slices.Contains(q.ExcludedBranches, branch) &&
+		(len(q.IncludedBranches) == 0 || slices.Contains(q.IncludedBranches, branch))
+}
+
+func queryLabelDiff(q *config.TideQuery, labels sets.Set[string]) (missing, forbidden []string) {
+	for _, required := range q.Labels {
+		found := false
+		for alternative := range strings.SplitSeq(required, ",") {
+			if labels.Has(alternative) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, strings.ReplaceAll(required, ",", " or "))
+		}
+	}
+	for _, label := range q.MissingLabels {
+		if labels.Has(label) {
+			forbidden = append(forbidden, label)
+		}
+	}
+	return missing, forbidden
+}
+
 // requirementDiff calculates the diff between a GitHub PR and a TideQuery.
 // This diff is defined with a string that describes some subset of the
 // differences and an integer counting the total number of differences.
@@ -146,13 +172,7 @@ func requirementDiff(pr *PullRequest, q *config.TideQuery, cc contextChecker, me
 
 	// Weight incorrect branches with very high diff so that we select the query
 	// for the correct branch.
-	targetBranchDenied := slices.Contains(q.ExcludedBranches, string(pr.BaseRef.Name))
-	// if no allowlist is configured, the target is OK by default
-	targetBranchAllowed := len(q.IncludedBranches) == 0
-	if slices.Contains(q.IncludedBranches, string(pr.BaseRef.Name)) {
-		targetBranchAllowed = true
-	}
-	if targetBranchDenied || !targetBranchAllowed {
+	if !queryMatchesBranch(q, string(pr.BaseRef.Name)) {
 		diff += 2000
 		if desc == "" {
 			desc = fmt.Sprintf(" Merging to branch %s is forbidden.", pr.BaseRef.Name)
@@ -180,21 +200,12 @@ func requirementDiff(pr *PullRequest, q *config.TideQuery, cc contextChecker, me
 		}
 	}
 
-	// Weight incorrect labels and statues with low (normal) diff values.
-	var missingLabels []string
-	for _, l1 := range q.Labels {
-		var found bool
-		altLabels := sets.New[string](strings.Split(l1, ",")...)
-		for _, l2 := range pr.Labels.Nodes {
-			if altLabels.Has(string(l2.Name)) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			missingLabels = append(missingLabels, strings.ReplaceAll(l1, ",", " or "))
-		}
+	// Weight incorrect labels and statuses with low (normal) diff values.
+	labels := make(sets.Set[string], len(pr.Labels.Nodes))
+	for _, label := range pr.Labels.Nodes {
+		labels.Insert(string(label.Name))
 	}
+	missingLabels, presentLabels := queryLabelDiff(q, labels)
 	diff += len(missingLabels)
 	if desc == "" && len(missingLabels) > 0 {
 		slices.Sort(missingLabels)
@@ -206,15 +217,6 @@ func requirementDiff(pr *PullRequest, q *config.TideQuery, cc contextChecker, me
 		}
 	}
 
-	var presentLabels []string
-	for _, l1 := range q.MissingLabels {
-		for _, l2 := range pr.Labels.Nodes {
-			if string(l2.Name) == l1 {
-				presentLabels = append(presentLabels, l1)
-				break
-			}
-		}
-	}
 	diff += len(presentLabels)
 	if desc == "" && len(presentLabels) > 0 {
 		slices.Sort(presentLabels)

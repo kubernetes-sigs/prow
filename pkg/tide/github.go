@@ -28,6 +28,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 
 	prowapi "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
@@ -382,11 +383,74 @@ func (gi *GitHubProvider) prepareMergeDetails(commitTemplates config.TideMergeCo
 	return ghMergeDetails
 }
 
+func (gi *GitHubProvider) checkMergeQuery(sp subpool, pr CodeReviewCommon, queries config.TideQueries) *mergeErr {
+	// A direct pull request read includes the label list and is revalidated by ghProxy.
+	current, err := gi.ghc.GetPullRequest(sp.org, sp.repo, pr.Number)
+	if err != nil {
+		return &mergeErr{err: fmt.Errorf("refreshing pull request for Tide query: %w", err), pr: pr.Number, operatorFacing: true}
+	}
+	if current == nil || current.Base.Ref == "" || current.Labels == nil {
+		return &mergeErr{err: errors.New("incomplete pull request data for Tide query"), pr: pr.Number, operatorFacing: true}
+	}
+	if current.Base.Ref != sp.branch {
+		return &mergeErr{err: errors.New("pull request base branch changed"), pr: pr.Number, userFacing: true}
+	}
+	labels := make(sets.Set[string], len(current.Labels))
+	for _, label := range current.Labels {
+		if label.Name == "" {
+			return &mergeErr{err: errors.New("incomplete pull request label data for Tide query"), pr: pr.Number, operatorFacing: true}
+		}
+		labels.Insert(label.Name)
+	}
+	for _, q := range queries {
+		if !queryMatchesBranch(&q, current.Base.Ref) {
+			continue
+		}
+		if q.Author != "" && github.NormLogin(q.Author) != github.NormLogin(current.User.Login) {
+			continue
+		}
+		if q.Milestone != "" && (current.Milestone == nil || current.Milestone.Title != q.Milestone) {
+			continue
+		}
+		// The REST response has no review decision. Keep the search observation
+		// for this qualifier when considering alternative queries.
+		if q.ReviewApprovedRequired && (pr.GitHub == nil || pr.GitHub.ReviewDecision != githubql.PullRequestReviewDecisionApproved) {
+			continue
+		}
+		if missing, forbidden := queryLabelDiff(&q, labels); len(missing) == 0 && len(forbidden) == 0 {
+			return nil
+		}
+	}
+	return &mergeErr{err: errors.New("pull request no longer matches a Tide query"), pr: pr.Number, userFacing: true}
+}
+
+func (gi *GitHubProvider) prepareMergeStatuses(sp subpool, pr CodeReviewCommon, dontUpdateStatus *threadSafePRSet, overwritePending bool, jobs prowJobsByContext, log *logrus.Entry) error {
+	// Ensure tide context has success state, otherwise PR merge will fail if branch protection
+	// in github is enabled and the loop to change tide context hasn't done it already.
+	dontUpdateStatus.insert(sp.org, sp.repo, pr.Number)
+	if err := setTideStatusSuccess(pr, gi.ghc, gi.cfg(), log); err != nil {
+		log.WithError(err).Error("Unable to set tide context to SUCCESS.")
+		return err
+	}
+
+	if i := len(jobs.pendingPresubmitJobs); i > 0 && overwritePending {
+		log.Infof("%d Contexts of pending presubmit jobs will be overwritten", i)
+		if err := gi.overwriteProwJobContextsWithStatusSuccess(pr, jobs, log); err != nil {
+			log.WithError(err).Error("Unable to set contexts of pending presubmit jobs to SUCCESS.")
+			return err
+		}
+	}
+	return nil
+}
+
 func (gi *GitHubProvider) mergePRs(sp subpool, prs []CodeReviewCommon, dontUpdateStatus *threadSafePRSet) ([]CodeReviewCommon, error) {
 	var merged []CodeReviewCommon
 	var errs []mergeErr
 	log := sp.log.WithField("merge-targets", prNumbers(prs))
 	tideConfig := gi.cfg().Tide
+	repo := config.OrgRepo{Org: sp.org, Repo: sp.repo}
+	queries := tideConfig.ResolvedQueries().QueryMap().ForRepo(repo)
+	commitTemplates := tideConfig.MergeCommitTemplate(repo)
 	tideContextPolicy := config.ParseTideContextPolicyOptions(sp.org, sp.repo, sp.branch, tideConfig.ContextOptions)
 	prowJobsForPRs := getProwJobsForPRs(prs, sp.pjs)
 
@@ -400,31 +464,25 @@ func (gi *GitHubProvider) mergePRs(sp subpool, prs []CodeReviewCommon, dontUpdat
 			continue
 		}
 
-		// Ensure tide context has success state, otherwise PR merge will fail if branch protection
-		// in github is enabled and the loop to change tide context hasn't done it already
-		dontUpdateStatus.insert(sp.org, sp.repo, pr.Number)
-		if err := setTideStatusSuccess(pr, gi.ghc, gi.cfg(), log); err != nil {
-			log.WithError(err).Error("Unable to set tide context to SUCCESS.")
-			errs = append(errs, mergeErr{err: err, pr: pr.Number, operatorFacing: true})
-			continue
-		}
-
-		// Overwrite context of pending presubmit prow jobs if enabled
-		if i := len(prowJobsForPRs[pr.Number].pendingPresubmitJobs); i > 0 && ptr.Deref(tideContextPolicy.OverwritePendingContexts, false) {
-			log.Infof("%d Contexts of pending presubmit jobs will be overwritten", i)
-			if err := gi.overwriteProwJobContextsWithStatusSuccess(pr, prowJobsForPRs[pr.Number], log); err != nil {
-				log.WithError(err).Error("Unable to set contexts of pending presubmit jobs to SUCCESS.")
-				errs = append(errs, mergeErr{err: err, pr: pr.Number, operatorFacing: true})
-				continue
-			}
-		}
-
-		commitTemplates := tideConfig.MergeCommitTemplate(config.OrgRepo{Org: sp.org, Repo: sp.repo})
+		ghMergeDetails := gi.prepareMergeDetails(commitTemplates, pr, *mergeMethod)
+		statusesPrepared := false
 		keepTrying, err := tryMerge(func() error {
-			ghMergeDetails := gi.prepareMergeDetails(commitTemplates, pr, *mergeMethod)
+			// Refresh eligibility for each attempt, including after a retry backoff.
+			if err := gi.checkMergeQuery(sp, pr, queries); err != nil {
+				return err
+			}
+			if !statusesPrepared {
+				if err := gi.prepareMergeStatuses(sp, pr, dontUpdateStatus, ptr.Deref(tideContextPolicy.OverwritePendingContexts, false), prowJobsForPRs[pr.Number], log); err != nil {
+					return &mergeErr{err: err, pr: pr.Number, operatorFacing: true}
+				}
+				statusesPrepared = true
+			}
 			return gi.ghc.Merge(sp.org, sp.repo, pr.Number, ghMergeDetails)
 		})
-		if err != nil {
+		if prepErr, ok := err.(*mergeErr); ok {
+			log.WithError(prepErr).Debug("Merge preparation failed.")
+			errs = append(errs, *prepErr)
+		} else if err != nil {
 			log.WithError(err).Debug("Merge failed.")
 			errs = append(errs, mergeErr{err: err, pr: pr.Number, userFacing: true})
 		} else {

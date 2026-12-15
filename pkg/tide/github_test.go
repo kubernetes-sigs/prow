@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -35,12 +36,171 @@ import (
 	"github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/diff"
+	"k8s.io/utils/ptr"
 
 	prowapi "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
 	"sigs.k8s.io/prow/pkg/config"
 	"sigs.k8s.io/prow/pkg/git/types"
 	"sigs.k8s.io/prow/pkg/github"
 )
+
+func TestMergePRsRevalidatesTideQuery(t *testing.T) {
+	t.Parallel()
+	tideConfig := loadTideConfig(t, config.Tide{TideGitHubConfig: config.TideGitHubConfig{
+		Queries: []config.TideQuerySpec{
+			{Repos: []string{"org/repo"}, TideQueryFragment: config.TideQueryFragment{
+				Labels: []string{"ready", "verified"}, MissingLabels: []string{"hold"}, IncludedBranches: []string{"main"},
+			}},
+			{Orgs: []string{"org"}, TideQueryFragment: config.TideQueryFragment{
+				Labels: []string{"alternate,override", "verified"}, MissingLabels: []string{"hold"},
+				Author: ptr.To("contributor"), Milestone: ptr.To("next"), ReviewApprovedRequired: ptr.To(true),
+			}},
+			{Repos: []string{"org/other"}},
+			{Orgs: []string{"org"}, ExcludedRepos: []string{"org/repo"}},
+			{Repos: []string{"org/repo"}, TideQueryFragment: config.TideQueryFragment{IncludedBranches: []string{"release"}}},
+			{Repos: []string{"org/repo"}, TideQueryFragment: config.TideQueryFragment{ExcludedBranches: []string{"main"}}},
+		},
+	}})
+	cfg := func() *config.Config { return &config.Config{ProwConfig: config.ProwConfig{Tide: tideConfig}} }
+	sp := subpool{org: "org", repo: "repo", branch: "main", log: logrus.WithField("test", t.Name())}
+
+	for _, tc := range []struct {
+		name         string
+		labels       []string
+		base         string
+		approved     bool
+		wantMerge    bool
+		wantOperator bool
+	}{
+		{name: "required labels present", labels: []string{"ready", "verified"}, wantMerge: true},
+		{name: "alternative query and label match", labels: []string{"override", "verified"}, approved: true, wantMerge: true},
+		{name: "alternative query also requires review", labels: []string{"override", "verified"}},
+		{name: "required label missing", labels: []string{"verified"}},
+		{name: "empty label list", labels: []string{}},
+		{name: "forbidden label present", labels: []string{"ready", "verified", "hold"}},
+		{name: "base branch changed", labels: []string{"ready", "verified"}, base: "release"},
+		{name: "labels omitted", wantOperator: true},
+		{name: "label name omitted", labels: []string{"ready", "verified", ""}, wantOperator: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pooled := testPRWithLabels(sp.org, sp.repo, sp.branch, 1, githubql.MergeableStateMergeable, []string{"ready", "verified"})
+			if tc.approved {
+				pooled.ReviewDecision = githubql.PullRequestReviewDecisionApproved
+			}
+			current := &github.PullRequest{
+				Base:      github.PullRequestBranch{Ref: sp.branch},
+				User:      github.User{Login: "Contributor"},
+				Milestone: &github.Milestone{Title: "next"},
+			}
+			if tc.labels != nil {
+				current.Labels = make([]github.Label, 0, len(tc.labels))
+				for _, name := range tc.labels {
+					current.Labels = append(current.Labels, github.Label{Name: name})
+				}
+			}
+			if tc.base != "" {
+				current.Base.Ref = tc.base
+			}
+			var reads, merges int
+			ghc := &ghcInterceptor{c: &fgc{}, interceptors: githubClientFuncs{
+				GetPullRequest: func(_ githubClient, org, repo string, number int) (*github.PullRequest, error) {
+					reads++
+					if org != sp.org || repo != sp.repo || number != int(pooled.Number) {
+						t.Fatalf("unexpected pull request read for %s/%s#%d", org, repo, number)
+					}
+					return current, nil
+				},
+				Merge: func(_ githubClient, _ string, _ string, _ int, details github.MergeDetails) error {
+					merges++
+					if details.SHA != string(pooled.HeadRefOID) {
+						t.Errorf("merge SHA = %q, want tested head %q", details.SHA, pooled.HeadRefOID)
+					}
+					return nil
+				},
+			}}
+			provider := newGitHubProvider(sp.log, ghc, nil, cfg, nil, false)
+			status := &threadSafePRSet{}
+			merged, err := provider.mergePRs(sp, []CodeReviewCommon{*CodeReviewCommonFromPullRequest(pooled)}, status)
+			wantMerges := 0
+			if tc.wantMerge {
+				wantMerges = 1
+			}
+			if reads != 1 || merges != wantMerges || len(merged) != wantMerges {
+				t.Errorf("reads = %d, merge calls = %d, merged = %v, want one read and %d merges", reads, merges, prNumbers(merged), wantMerges)
+			}
+			if status.has(sp.org, sp.repo, int(pooled.Number)) != tc.wantMerge {
+				t.Errorf("unexpected status preparation for merge result %t", tc.wantMerge)
+			}
+			if tc.wantMerge {
+				if err != nil {
+					t.Fatalf("unexpected merge error: %v", err)
+				}
+				return
+			}
+			var failure *mergeFailure
+			if !errors.As(err, &failure) || len(failure.errs) != 1 {
+				t.Fatalf("expected one merge failure, got %v", err)
+			}
+			if got := failure.errs[0]; got.operatorFacing != tc.wantOperator || got.userFacing == tc.wantOperator {
+				t.Errorf("unexpected error classification: %+v", got)
+			}
+		})
+	}
+}
+
+func TestMergePRsRevalidatesRetryAndReportsPartialBatch(t *testing.T) {
+	t.Parallel()
+	tideConfig := loadTideConfig(t, config.Tide{TideGitHubConfig: config.TideGitHubConfig{
+		Queries: []config.TideQuerySpec{{Repos: []string{"org/repo"}, TideQueryFragment: config.TideQueryFragment{Labels: []string{"ready"}}}},
+	}})
+	cfg := func() *config.Config { return &config.Config{ProwConfig: config.ProwConfig{Tide: tideConfig}} }
+	sp := subpool{org: "org", repo: "repo", branch: "main", log: logrus.WithField("test", t.Name())}
+	for _, number := range []int{1, 2, 3, 4, 5} {
+		pr := testPR(sp.org, sp.repo, sp.branch, number, githubql.MergeableStateMergeable)
+		sp.prs = append(sp.prs, *CodeReviewCommonFromPullRequest(pr))
+	}
+	var reads, calls []int
+	readCount := map[int]int{}
+	lookupErr := errors.New("lookup unavailable")
+	ghc := &ghcInterceptor{c: &fgc{}, interceptors: githubClientFuncs{
+		GetPullRequest: func(_ githubClient, _, _ string, number int) (*github.PullRequest, error) {
+			reads = append(reads, number)
+			readCount[number]++
+			if number == 3 {
+				return nil, lookupErr
+			}
+			labels := []github.Label{{Name: "ready"}}
+			if number == 2 && readCount[number] > 1 {
+				labels = []github.Label{}
+			}
+			return &github.PullRequest{Base: github.PullRequestBranch{Ref: sp.branch}, Labels: labels}, nil
+		},
+		Merge: func(_ githubClient, _, _ string, number int, _ github.MergeDetails) error {
+			calls = append(calls, number)
+			if number == 2 {
+				return github.UnmergablePRBaseChangedError("base changed")
+			}
+			return nil
+		},
+	}}
+	provider := newGitHubProvider(sp.log, ghc, nil, cfg, nil, false)
+	synctest.Test(t, func(t *testing.T) {
+		merged, err := provider.mergePRs(sp, sp.prs[:4], &threadSafePRSet{})
+		if !slices.Equal(reads, []int{1, 2, 2, 3, 4}) || !slices.Equal(calls, []int{1, 2, 4}) {
+			t.Errorf("reads = %v, merge calls = %v, want reads [1 2 2 3 4] and merge calls [1 2 4]", reads, calls)
+		}
+		var failure *mergeFailure
+		if !errors.As(err, &failure) || !slices.Equal(failure.failedPRs(), []int{2, 3}) {
+			t.Fatalf("expected merge failures for PRs 2 and 3, got %v", err)
+		}
+		if !slices.Equal(prNumbers(merged), []int{1, 4}) || !strings.Contains(failure.historyMessage(), "partial merge [1 4]") {
+			t.Errorf("expected partial merge of PRs 1 and 4, got %v and %v", prNumbers(merged), failure)
+		}
+		if !failure.errs[0].userFacing || !failure.errs[1].operatorFacing || !errors.Is(failure.errs[1].err, lookupErr) {
+			t.Errorf("unexpected error classification: %+v", failure.errs)
+		}
+	})
+}
 
 func TestSearch(t *testing.T) {
 	const q = "random search string"

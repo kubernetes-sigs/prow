@@ -726,6 +726,7 @@ type githubClientFuncs struct {
 	CreateStatus               func(ghc githubClient, org, repo, ref string, s github.Status) error
 	GetCombinedStatus          func(ghc githubClient, org, repo, ref string) (*github.CombinedStatus, error)
 	ListCheckRuns              func(ghc githubClient, org, repo, ref string) (*github.CheckRunList, error)
+	GetPullRequest             func(ghc githubClient, org, repo string, number int) (*github.PullRequest, error)
 	GetPullRequestChanges      func(ghc githubClient, org, repo string, number int) ([]github.PullRequestChange, error)
 	ListIssueComments          func(ghc githubClient, org, repo string, number int) ([]github.IssueComment, error)
 	BotUserChecker             func(ghc githubClient) (func(candidate string) bool, error)
@@ -784,6 +785,13 @@ func (f *ghcInterceptor) ListCheckRuns(org, repo, ref string) (*github.CheckRunL
 		return f.interceptors.ListCheckRuns(f.c, org, repo, ref)
 	}
 	return f.c.ListCheckRuns(org, repo, ref)
+}
+
+func (f *ghcInterceptor) GetPullRequest(org, repo string, number int) (*github.PullRequest, error) {
+	if f.interceptors.GetPullRequest != nil {
+		return f.interceptors.GetPullRequest(f.c, org, repo, number)
+	}
+	return f.c.GetPullRequest(org, repo, number)
 }
 
 func (f *ghcInterceptor) GetPullRequestChanges(org, repo string, number int) ([]github.PullRequestChange, error) {
@@ -949,6 +957,25 @@ func (f *fgc) ListCheckRuns(org, repo, ref string) (*github.CheckRunList, error)
 		return f.checkRuns, nil
 	}
 	return &github.CheckRunList{}, nil
+}
+
+func (f *fgc) GetPullRequest(org, repo string, number int) (*github.PullRequest, error) {
+	for _, prs := range f.prs {
+		for _, pr := range prs {
+			if string(pr.Repository.Owner.Login) != org || string(pr.Repository.Name) != repo || int(pr.Number) != number {
+				continue
+			}
+			labels := make([]github.Label, 0, len(pr.Labels.Nodes))
+			for _, label := range pr.Labels.Nodes {
+				labels = append(labels, github.Label{Name: string(label.Name)})
+			}
+			return &github.PullRequest{
+				Base:   github.PullRequestBranch{Ref: string(pr.BaseRef.Name)},
+				Labels: labels,
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("pull request %s/%s#%d not found", org, repo, number)
 }
 
 func (f *fgc) GetPullRequestChanges(org, repo string, number int) ([]github.PullRequestChange, error) {
@@ -2208,6 +2235,9 @@ func testTakeAction(clients localgit.Clients, t *testing.T) {
 				ProwConfig: config.ProwConfig{
 					ProwJobNamespace: pjNamespace,
 					Scheduler:        config.Scheduler{Enabled: tc.enableScheduling},
+					Tide: loadTideConfig(t, config.Tide{TideGitHubConfig: config.TideGitHubConfig{
+						Queries: []config.TideQuerySpec{{Repos: []string{"o/r"}}},
+					}}),
 				},
 			}
 			if err := cfg.SetPresubmits(
@@ -2288,6 +2318,7 @@ func testTakeAction(clients localgit.Clients, t *testing.T) {
 				branch: defaultBranch,
 				sha:    defaultBranch,
 			}
+			fgc := fgc{mergeErrs: tc.mergeErrs, prs: map[string][]PullRequest{}}
 			genPulls := func(nums []int) []CodeReviewCommon {
 				var prs []CodeReviewCommon
 				for _, i := range nums {
@@ -2301,18 +2332,17 @@ func testTakeAction(clients localgit.Clients, t *testing.T) {
 						t.Fatalf("Error checking out master: %v", err)
 					}
 					oid := githubql.String(fmt.Sprintf("origin/pr-%d", i))
-					var pr PullRequest
-					pr.Number = githubql.Int(i)
+					pr := testPR(sp.org, sp.repo, sp.branch, i, githubql.MergeableStateMergeable)
 					pr.HeadRefOID = oid
 					pr.Commits.Nodes = []struct {
 						Commit Commit
 					}{{Commit: Commit{OID: oid}}}
-					sp.prs = append(sp.prs, *CodeReviewCommonFromPullRequest(&pr))
-					prs = append(prs, *CodeReviewCommonFromPullRequest(&pr))
+					fgc.prs[sp.org] = append(fgc.prs[sp.org], *pr)
+					sp.prs = append(sp.prs, *CodeReviewCommonFromPullRequest(pr))
+					prs = append(prs, *CodeReviewCommonFromPullRequest(pr))
 				}
 				return prs
 			}
-			fgc := fgc{mergeErrs: tc.mergeErrs}
 			log := logrus.WithField("controller", "tide")
 			ghProvider := newGitHubProvider(log, &fgc, gc, ca.Config, nil, false)
 			ctx := context.Background()
