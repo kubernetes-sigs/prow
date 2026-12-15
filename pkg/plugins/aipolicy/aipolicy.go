@@ -64,7 +64,7 @@ func helpProvider(_ *plugins.Configuration, _ []config.OrgRepo) (*pluginhelp.Plu
 		Description: "Posts a summary of the Kubernetes AI guidance, with a link to the full policy. Optionally tags a user who might be unaware of the policy.",
 		Featured:    false,
 		WhoCanUse:   "Anyone",
-		Examples:    []string{"/ai-policy", "/ai-policy @someone"},
+		Examples:    []string{"/ai-policy", "/ai-policy @suspected-ai-bot"},
 	})
 	return pluginHelp, nil
 }
