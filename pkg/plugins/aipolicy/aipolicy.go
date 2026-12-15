@@ -61,7 +61,7 @@ func helpProvider(_ *plugins.Configuration, _ []config.OrgRepo) (*pluginhelp.Plu
 	}
 	pluginHelp.AddCommand(pluginhelp.Command{
 		Usage:       "/ai-policy [@userlogin]",
-		Description: "Posts a summary of the Kubernetes AI guidance, with a link to the full policy. Optionally tags a user.",
+		Description: "Posts a summary of the Kubernetes AI guidance, with a link to the full policy. Optionally tags a user who might be unaware of the policy.",
 		Featured:    false,
 		WhoCanUse:   "Anyone",
 		Examples:    []string{"/ai-policy", "/ai-policy @someone"},
