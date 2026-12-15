@@ -34,7 +34,7 @@ const (
 	PluginName = "ai-policy"
 
 	// Direct link to the source AI guidance
-	PolicyURL = "https://www.kubernetes.dev/docs/guide/pull-requests/#ai-guidance"
+	PolicyURL = "https://www.kubernetes.dev/docs/guide/contributing/#ai-guidance"
 )
 
 // Matches "/ai-policy" on its own line, optionally followed by a
