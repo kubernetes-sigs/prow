@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/sirupsen/logrus"
@@ -62,13 +63,22 @@ type Owners struct {
 	filenames []string
 	repo      Repo
 	seed      int64
+	// ownersSet memoizes GetOwnersSet, which is called many times while a PR is
+	// evaluated. It is nil when Owners is built without NewOwners, and the set
+	// is then computed on every call.
+	ownersSet *ownersSetCache
 
 	log *logrus.Entry
 }
 
+type ownersSetCache struct {
+	once sync.Once
+	set  sets.Set[string]
+}
+
 // NewOwners consturcts a new Owners instance. filenames is the slice of files changed.
 func NewOwners(log *logrus.Entry, filenames []string, r Repo, s int64) Owners {
-	return Owners{filenamesUnfiltered: filenames, filenames: filenames, repo: r, seed: s, log: log}
+	return Owners{filenamesUnfiltered: filenames, filenames: filenames, repo: r, seed: s, log: log, ownersSet: &ownersSetCache{}}
 }
 
 // GetApprovers returns a map from ownersFiles -> people that are approvers in them
@@ -209,6 +219,17 @@ func (o Owners) GetSuggestedApprovers(reverseMap map[string]sets.Set[string], po
 
 // GetOwnersSet returns a set containing all the Owners files necessary to get the PR approved
 func (o Owners) GetOwnersSet() sets.Set[string] {
+	if o.ownersSet == nil {
+		return o.computeOwnersSet()
+	}
+	o.ownersSet.once.Do(func() {
+		o.ownersSet.set = o.computeOwnersSet()
+	})
+	// Callers may modify the returned set, so they get a copy of the memoized one.
+	return o.ownersSet.set.Clone()
+}
+
+func (o Owners) computeOwnersSet() sets.Set[string] {
 	owners := sets.New[string]()
 	dirFiles := map[string][]string{}
 
@@ -264,7 +285,8 @@ func (o Owners) removeSubdirs(dirs sets.Set[string], dirFiles map[string][]strin
 	}
 
 	// approverSets returns the distinct approver sets of the files owned by dir.
-	// Approvers are looked up only for dirs that have a higher level dir in the set.
+	// Approvers are looked up lazily, only for the dirs that are compared:
+	// a dir that has a higher level dir in the set, and that higher level dir.
 	cache := map[string][]sets.Set[string]{}
 	approverSets := func(dir string) []sets.Set[string] {
 		if result, ok := cache[dir]; ok {
@@ -287,12 +309,15 @@ func (o Owners) removeSubdirs(dirs sets.Set[string], dirFiles map[string][]strin
 	// coveredBy reports whether approvers of every file owned by parent are sure
 	// to approve every file owned by dir. That holds when each file of dir can be
 	// approved by all approvers of some file of parent, since one of them must approve.
+	// Without recorded files for either dir the coverage can't be shown, so the
+	// subdir is kept rather than letting parent approvers approve it.
 	coveredBy := func(dir, parent string) bool {
 		parentSets := approverSets(parent)
-		if len(parentSets) == 0 {
-			return true
+		dirSets := approverSets(dir)
+		if len(parentSets) == 0 || len(dirSets) == 0 {
+			return false
 		}
-		for _, dirSet := range approverSets(dir) {
+		for _, dirSet := range dirSets {
 			if !slices.ContainsFunc(parentSets, dirSet.IsSuperset) {
 				return false
 			}

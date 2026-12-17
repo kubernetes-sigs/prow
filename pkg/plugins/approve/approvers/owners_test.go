@@ -344,15 +344,15 @@ func TestGetOwnersSet(t *testing.T) {
 				fr.approversMap[file] = fr.Approvers(file).Union(setToLowerMulti(approvers))
 			}
 		})
-		testOwners := Owners{
-			filenames: test.filenames,
-			repo:      repo,
-			seed:      TestSeed,
-			log:       logrus.WithField("plugin", "some_plugin"),
-		}
+		testOwners := NewOwners(logrus.WithField("plugin", "some_plugin"), test.filenames, repo, TestSeed)
 		oSet := testOwners.GetOwnersSet()
 		if !oSet.Equal(test.expectedOwnersFiles) {
 			t.Errorf("Failed for test %v.  Expected Owners: %v. Actual Owners %v", test.testName, test.expectedOwnersFiles, oSet)
+		}
+		// The set is memoized, so modifying a returned set must not change later results.
+		oSet.Insert("modified")
+		if oSet = testOwners.GetOwnersSet(); !oSet.Equal(test.expectedOwnersFiles) {
+			t.Errorf("Failed for test %v on second call.  Expected Owners: %v. Actual Owners %v", test.testName, test.expectedOwnersFiles, oSet)
 		}
 	}
 }
@@ -759,35 +759,51 @@ func TestRemoveSubdirs(t *testing.T) {
 		{
 			testName:    "Root and One Level Below PR",
 			directories: sets.New[string]("", "a/"),
+			dirFiles:    map[string][]string{"": {"README.md"}, "a/": {"a/test.go"}},
 			expected:    sets.New[string](""),
 		},
 		{
 			testName:    "Two Separate Branches",
 			directories: sets.New[string]("a/", "c/"),
+			dirFiles:    map[string][]string{"a/": {"a/test.go"}, "c/": {"c/test.go"}},
 			expected:    sets.New[string]("a/", "c/"),
 		},
 		{
 			testName:    "Lots of Branches and Leaves",
 			directories: sets.New[string]("a", "a/combo", "a/d", "b", "c"),
-			expected:    sets.New[string]("a", "b", "c"),
+			dirFiles: map[string][]string{
+				"a":       {"a/test.go"},
+				"a/combo": {"a/combo/test.go"},
+				"a/d":     {"a/d/test.go"},
+				"b":       {"b/test.go"},
+				"c":       {"c/test.go"},
+			},
+			expected: sets.New[string]("a", "b", "c"),
 		},
 		{
 			testName:       "NoParentOwners",
 			directories:    sets.New[string]("a", "a/combo"),
 			noParentOwners: map[string]bool{"a/combo": true},
+			dirFiles:       map[string][]string{"a": {"a/test.go"}, "a/combo": {"a/combo/test.go"}},
 			expected:       sets.New[string]("a", "a/combo"),
 		},
 		{
 			testName:       "NoParentOwners in relative path",
 			directories:    sets.New[string]("a", "a/b/combo"),
 			noParentOwners: map[string]bool{"a/b": true},
+			dirFiles:       map[string][]string{"a": {"a/test.go"}, "a/b/combo": {"a/b/combo/test.go"}},
 			expected:       sets.New[string]("a", "a/b/combo"),
 		},
 		{
 			testName:       "NoParentOwners with child",
 			directories:    sets.New[string]("a", "a/b", "a/b/combo"),
 			noParentOwners: map[string]bool{"a/b": true},
-			expected:       sets.New[string]("a", "a/b"),
+			dirFiles: map[string][]string{
+				"a":         {"a/test.go"},
+				"a/b":       {"a/b/test.go"},
+				"a/b/combo": {"a/b/combo/test.go"},
+			},
+			expected: sets.New[string]("a", "a/b"),
 		},
 		{
 			testName:    "Subdir kept when parent approver comes only from a filter",
@@ -832,6 +848,17 @@ func TestRemoveSubdirs(t *testing.T) {
 				"a/b/Makefile": sets.New[string]("alice", "anne", "bill"),
 			},
 			expected: sets.New[string](""),
+		},
+		{
+			testName:    "Subdir kept when dirFiles is missing",
+			directories: sets.New[string]("", "a"),
+			expected:    sets.New[string]("", "a"),
+		},
+		{
+			testName:    "Subdir kept when dirFiles has no files for it",
+			directories: sets.New[string]("", "a"),
+			dirFiles:    map[string][]string{"": {"README.md"}},
+			expected:    sets.New[string]("", "a"),
 		},
 	}
 
