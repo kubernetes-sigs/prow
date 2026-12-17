@@ -23,6 +23,7 @@ import (
 	"math/rand"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/template"
@@ -209,6 +210,7 @@ func (o Owners) GetSuggestedApprovers(reverseMap map[string]sets.Set[string], po
 // GetOwnersSet returns a set containing all the Owners files necessary to get the PR approved
 func (o Owners) GetOwnersSet() sets.Set[string] {
 	owners := sets.New[string]()
+	dirFiles := map[string][]string{}
 
 	var newFilenames []string
 	for _, toApprove := range o.filenames {
@@ -218,12 +220,13 @@ func (o Owners) GetOwnersSet() sets.Set[string] {
 		if strings.Contains(filepath.Dir(filepath.Dir(toApprove)), ownersFile) && o.repo.IsAutoApproveUnownedSubfolders(ownersFile) {
 			continue
 		}
-		owners.Insert(o.repo.FindApproverOwnersForFile(toApprove))
+		owners.Insert(ownersFile)
+		dirFiles[ownersFile] = append(dirFiles[ownersFile], toApprove)
 		newFilenames = append(newFilenames, toApprove)
 
 	}
 	o.filenames = newFilenames
-	o.removeSubdirs(owners)
+	o.removeSubdirs(owners, dirFiles)
 	return owners
 }
 
@@ -239,16 +242,20 @@ func (o Owners) GetShuffledApprovers() []string {
 	return people
 }
 
-// removeSubdirs takes a set of directories as an input and removes all subdirectories.
-// E.g. [a, a/b/c, d/e, d/e/f] -> [a, d/e]
+// removeSubdirs takes a set of directories as an input and removes the subdirectories
+// whose files are already covered by the closest higher level dir in the set.
+// E.g. [a, a/b/c, d/e, d/e/f] -> [a, d/e] when OWNERS files have no filters.
+// dirFiles maps each dir to the PR files it owns.
 // Subdirs will not be removed if they are configured to have no parent OWNERS files or if any
 // OWNERS file in the relative path between the subdir and the higher level dir is configured to
 // have no parent OWNERS files.
-// A subdir is also kept when an approver of the closest higher level dir cannot approve
-// one of the subdir files. This happens when the higher level OWNERS file lists that
-// approver only in a filter that does not match the subdir file, e.g. a "^Makefile$" filter
-// in the root OWNERS file must not let its approvers approve every file in the repo.
-func (o Owners) removeSubdirs(dirs sets.Set[string]) {
+// A subdir is also kept unless any approvers that approve the files of the higher level dir
+// are sure to approve the subdir files too. Approvers listed only in an OWNERS filter can
+// approve a higher level dir without being able to approve its subdirs, e.g. a "^Makefile$"
+// filter in the root OWNERS file must not let its approvers approve every file in the repo.
+// The check is conservative: a subdir is removed only when, for each of its files, all
+// approvers of some file of the higher level dir can approve that subdir file.
+func (o Owners) removeSubdirs(dirs sets.Set[string], dirFiles map[string][]string) {
 	canonicalize := func(p string) string {
 		if p == "." {
 			return ""
@@ -256,27 +263,37 @@ func (o Owners) removeSubdirs(dirs sets.Set[string]) {
 		return p
 	}
 
-	dirFiles := map[string][]string{}
-	for _, fn := range o.filenames {
-		dir := o.repo.FindApproverOwnersForFile(fn)
-		dirFiles[dir] = append(dirFiles[dir], fn)
-	}
-	fileApprovers := map[string]sets.Set[string]{}
-	approversForFile := func(fn string) sets.Set[string] {
-		if _, ok := fileApprovers[fn]; !ok {
-			fileApprovers[fn] = o.repo.Approvers(fn).Set()
+	// approverSets returns the distinct approver sets of the files owned by dir.
+	// Approvers are looked up only for dirs that have a higher level dir in the set.
+	cache := map[string][]sets.Set[string]{}
+	approverSets := func(dir string) []sets.Set[string] {
+		if result, ok := cache[dir]; ok {
+			return result
 		}
-		return fileApprovers[fn]
-	}
-	// coveredBy reports whether every approver of the files owned by parent
-	// can also approve every file owned by dir.
-	coveredBy := func(dir, parent string) bool {
-		parentApprovers := sets.New[string]()
-		for _, fn := range dirFiles[parent] {
-			parentApprovers = parentApprovers.Union(approversForFile(fn))
-		}
+		seen := sets.New[string]()
+		var result []sets.Set[string]
 		for _, fn := range dirFiles[dir] {
-			if !approversForFile(fn).IsSuperset(parentApprovers) {
+			approvers := o.repo.Approvers(fn).Set()
+			key := strings.Join(sets.List(approvers), ",")
+			if seen.Has(key) {
+				continue
+			}
+			seen.Insert(key)
+			result = append(result, approvers)
+		}
+		cache[dir] = result
+		return result
+	}
+	// coveredBy reports whether approvers of every file owned by parent are sure
+	// to approve every file owned by dir. That holds when each file of dir can be
+	// approved by all approvers of some file of parent, since one of them must approve.
+	coveredBy := func(dir, parent string) bool {
+		parentSets := approverSets(parent)
+		if len(parentSets) == 0 {
+			return true
+		}
+		for _, dirSet := range approverSets(dir) {
+			if !slices.ContainsFunc(parentSets, dirSet.IsSuperset) {
 				return false
 			}
 		}

@@ -438,7 +438,7 @@ func TestIsApproved(t *testing.T) {
 		testName                        string
 		filenames                       []string
 		autoApproveUnownedSubfoldersMap map[string]bool
-		// filterApprovers are approvers listed in a filter that matches only the given file.
+		// filterApprovers are approvers that an OWNERS filter adds for the given file.
 		filterApprovers   map[string]sets.Set[string]
 		currentlyApproved sets.Set[string]
 		testSeed          int64
@@ -572,7 +572,8 @@ func TestIsApproved(t *testing.T) {
 			isApproved:        true,
 		},
 		{
-			testName:          "Approver from a filter approves matching files in root and subfolders",
+			// E.g. an unanchored "Makefile$" filter in the root OWNERS file, which also matches a/Makefile.
+			testName:          "Approver from an unanchored filter approves matching files in root and subfolders",
 			filenames:         []string{"Makefile", "a/Makefile"},
 			filterApprovers:   map[string]sets.Set[string]{"Makefile": sets.New[string]("Rita"), "a/Makefile": sets.New[string]("Rita")},
 			currentlyApproved: sets.New[string]("Rita"),
