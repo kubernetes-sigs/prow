@@ -244,6 +244,10 @@ func (o Owners) GetShuffledApprovers() []string {
 // Subdirs will not be removed if they are configured to have no parent OWNERS files or if any
 // OWNERS file in the relative path between the subdir and the higher level dir is configured to
 // have no parent OWNERS files.
+// A subdir is also kept when an approver of the closest higher level dir cannot approve
+// one of the subdir files. This happens when the higher level OWNERS file lists that
+// approver only in a filter that does not match the subdir file, e.g. a "^Makefile$" filter
+// in the root OWNERS file must not let its approvers approve every file in the repo.
 func (o Owners) removeSubdirs(dirs sets.Set[string]) {
 	canonicalize := func(p string) string {
 		if p == "." {
@@ -251,12 +255,44 @@ func (o Owners) removeSubdirs(dirs sets.Set[string]) {
 		}
 		return p
 	}
+
+	dirFiles := map[string][]string{}
+	for _, fn := range o.filenames {
+		dir := o.repo.FindApproverOwnersForFile(fn)
+		dirFiles[dir] = append(dirFiles[dir], fn)
+	}
+	fileApprovers := map[string]sets.Set[string]{}
+	approversForFile := func(fn string) sets.Set[string] {
+		if _, ok := fileApprovers[fn]; !ok {
+			fileApprovers[fn] = o.repo.Approvers(fn).Set()
+		}
+		return fileApprovers[fn]
+	}
+	// coveredBy reports whether every approver of the files owned by parent
+	// can also approve every file owned by dir.
+	coveredBy := func(dir, parent string) bool {
+		parentApprovers := sets.New[string]()
+		for _, fn := range dirFiles[parent] {
+			parentApprovers = parentApprovers.Union(approversForFile(fn))
+		}
+		for _, fn := range dirFiles[dir] {
+			if !approversForFile(fn).IsSuperset(parentApprovers) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// sets.List sorts parents before their subdirs, so each dir is compared
+	// with the closest higher level dir that remains in the set.
 	for _, dir := range sets.List(dirs) {
 		path := dir
 		for !o.repo.IsNoParentOwners(path) && canonicalize(path) != "" {
 			path = filepath.Dir(path)
 			if dirs.Has(canonicalize(path)) {
-				dirs.Delete(dir)
+				if coveredBy(dir, canonicalize(path)) {
+					dirs.Delete(dir)
+				}
 				break
 			}
 		}

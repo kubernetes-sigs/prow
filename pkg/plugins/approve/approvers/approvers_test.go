@@ -438,9 +438,11 @@ func TestIsApproved(t *testing.T) {
 		testName                        string
 		filenames                       []string
 		autoApproveUnownedSubfoldersMap map[string]bool
-		currentlyApproved               sets.Set[string]
-		testSeed                        int64
-		isApproved                      bool
+		// filterApprovers are approvers listed in a filter that matches only the given file.
+		filterApprovers   map[string]sets.Set[string]
+		currentlyApproved sets.Set[string]
+		testSeed          int64
+		isApproved        bool
 	}{
 		{
 			testName:          "Empty PR",
@@ -548,11 +550,45 @@ func TestIsApproved(t *testing.T) {
 			autoApproveUnownedSubfoldersMap: map[string]bool{"a": true},
 			isApproved:                      false,
 		},
+		{
+			testName:          "Root file approver from a filter does not approve files in subfolders",
+			filenames:         []string{"Makefile", "a/test.go"},
+			filterApprovers:   map[string]sets.Set[string]{"Makefile": sets.New[string]("Rita")},
+			currentlyApproved: sets.New[string]("Rita"),
+			isApproved:        false,
+		},
+		{
+			testName:          "Root file approver from a filter and subfolder approver approve",
+			filenames:         []string{"Makefile", "a/test.go"},
+			filterApprovers:   map[string]sets.Set[string]{"Makefile": sets.New[string]("Rita")},
+			currentlyApproved: sets.New[string]("Rita", "Anne"),
+			isApproved:        true,
+		},
+		{
+			testName:          "Root approver approves root file with a filter and files in subfolders",
+			filenames:         []string{"Makefile", "a/test.go"},
+			filterApprovers:   map[string]sets.Set[string]{"Makefile": sets.New[string]("Rita")},
+			currentlyApproved: sets.New[string]("Alice"),
+			isApproved:        true,
+		},
+		{
+			testName:          "Approver from a filter approves matching files in root and subfolders",
+			filenames:         []string{"Makefile", "a/Makefile"},
+			filterApprovers:   map[string]sets.Set[string]{"Makefile": sets.New[string]("Rita"), "a/Makefile": sets.New[string]("Rita")},
+			currentlyApproved: sets.New[string]("Rita"),
+			isApproved:        true,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.testName, func(t *testing.T) {
-			testApprovers := NewApprovers(Owners{filenames: test.filenames, repo: createFakeRepo(FakeRepoMap, func(fr *FakeRepo) { fr.autoApproveUnownedSubfolders = test.autoApproveUnownedSubfoldersMap }), seed: test.testSeed, log: logrus.WithField("plugin", "some_plugin")})
+			repo := createFakeRepo(FakeRepoMap, func(fr *FakeRepo) {
+				fr.autoApproveUnownedSubfolders = test.autoApproveUnownedSubfoldersMap
+				for file, approvers := range test.filterApprovers {
+					fr.approversMap[file] = fr.Approvers(file).Union(setToLowerMulti(approvers))
+				}
+			})
+			testApprovers := NewApprovers(Owners{filenames: test.filenames, repo: repo, seed: test.testSeed, log: logrus.WithField("plugin", "some_plugin")})
 			for approver := range test.currentlyApproved {
 				testApprovers.AddApprover(approver, "REFERENCE", false)
 			}

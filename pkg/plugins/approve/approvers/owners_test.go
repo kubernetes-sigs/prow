@@ -281,8 +281,10 @@ func TestGetOwnersSet(t *testing.T) {
 	}
 
 	tests := []struct {
-		testName            string
-		filenames           []string
+		testName  string
+		filenames []string
+		// filterApprovers are approvers listed in a filter that matches only the given file.
+		filterApprovers     map[string]sets.Set[string]
 		expectedOwnersFiles sets.Set[string]
 	}{
 		{
@@ -315,12 +317,29 @@ func TestGetOwnersSet(t *testing.T) {
 			filenames:           []string{"a/test.go", "a/c/test.go"},
 			expectedOwnersFiles: sets.New[string]("a"),
 		},
+		{
+			testName:            "Root File with Filter Approver and Leaf File PR",
+			filenames:           []string{"Makefile", "a/test.go"},
+			filterApprovers:     map[string]sets.Set[string]{"Makefile": sets.New[string]("Rita")},
+			expectedOwnersFiles: sets.New[string]("", "a"),
+		},
+		{
+			testName:            "Root and Leaf Files with Same Filter Approver PR",
+			filenames:           []string{"Makefile", "a/Makefile"},
+			filterApprovers:     map[string]sets.Set[string]{"Makefile": sets.New[string]("Rita"), "a/Makefile": sets.New[string]("Rita")},
+			expectedOwnersFiles: sets.New[string](""),
+		},
 	}
 
 	for _, test := range tests {
+		repo := createFakeRepo(FakeRepoMap, func(fr *FakeRepo) {
+			for file, approvers := range test.filterApprovers {
+				fr.approversMap[file] = fr.Approvers(file).Union(setToLowerMulti(approvers))
+			}
+		})
 		testOwners := Owners{
 			filenames: test.filenames,
-			repo:      createFakeRepo(FakeRepoMap),
+			repo:      repo,
 			seed:      TestSeed,
 			log:       logrus.WithField("plugin", "some_plugin"),
 		}
