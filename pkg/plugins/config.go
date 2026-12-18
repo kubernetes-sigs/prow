@@ -92,6 +92,7 @@ type Configuration struct {
 	ProjectManager       ProjectManager               `json:"project_manager,omitempty"`
 	RequireMatchingLabel []RequireMatchingLabel       `json:"require_matching_label,omitempty"`
 	Retitle              Retitle                      `json:"retitle,omitempty"`
+	Lifecycle            Lifecycle                    `json:"lifecycle,omitempty"`
 	Slack                Slack                        `json:"slack,omitempty"`
 	SigMention           SigMention                   `json:"sigmention,omitempty"`
 	Size                 Size                         `json:"size,omitempty"`
@@ -100,6 +101,16 @@ type Configuration struct {
 	Override             Override                     `json:"override,omitempty"`
 	Help                 Help                         `json:"help,omitempty"`
 	InvalidCommitMsg     []InvalidCommitMsg           `json:"invalid_commit_msg,omitempty"`
+}
+
+// Lifecycle is the config for the lifecycle plugin.
+type Lifecycle struct {
+	// TrustedApps is the explicit list of GitHub apps whose comments are allowed
+	// to close issues and pull requests the same way org members and repo
+	// collaborators are. The list should contain usernames of each GitHub App
+	// without the [bot] suffix, for automations that cannot be added as
+	// collaborators. By default, lifecycle ignores this list.
+	TrustedApps []string `json:"trusted_apps,omitempty"`
 }
 
 type Help struct {
