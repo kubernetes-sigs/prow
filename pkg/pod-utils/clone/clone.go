@@ -134,20 +134,29 @@ func censorToken(msg, token string) string {
 	return string(censored)
 }
 
+// HostAndPathForRefs splits the checkout path relative to the src directory at
+// the first slash. The first component usually names the source host. The
+// remaining path is empty for a single-component checkout path.
+func HostAndPathForRefs(refs prowapi.Refs) (host, basePath string) {
+	host, basePath, _ = strings.Cut(relativePathForRefs(refs), "/")
+	return host, basePath
+}
+
 // PathForRefs determines the full path to where
 // refs should be cloned
 func PathForRefs(baseDir string, refs prowapi.Refs) string {
-	var clonePath string
+	return path.Join(baseDir, "src", relativePathForRefs(refs))
+}
+
+func relativePathForRefs(refs prowapi.Refs) string {
 	if refs.PathAlias != "" {
-		clonePath = refs.PathAlias
-	} else if refs.RepoLink != "" {
-		// Drop the protocol from the RepoLink
-		parts := strings.Split(refs.RepoLink, "://")
-		clonePath = parts[len(parts)-1]
-	} else {
-		clonePath = fmt.Sprintf("%s/%s/%s", github.DefaultHost, refs.Org, refs.Repo)
+		return refs.PathAlias
 	}
-	return path.Join(baseDir, "src", clonePath)
+	if refs.RepoLink != "" {
+		parts := strings.Split(refs.RepoLink, "://")
+		return parts[len(parts)-1]
+	}
+	return fmt.Sprintf("%s/%s/%s", github.DefaultHost, refs.Org, refs.Repo)
 }
 
 // gitCtx collects a few common values needed for all git commands.
