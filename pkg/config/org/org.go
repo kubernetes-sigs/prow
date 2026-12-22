@@ -18,6 +18,7 @@ package org
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -46,6 +47,30 @@ type Metadata struct {
 	HasRepositoryProjects        *bool                       `json:"has_repository_projects,omitempty"`
 	DefaultRepositoryPermission  *github.RepoPermissionLevel `json:"default_repository_permission,omitempty"`
 	MembersCanCreateRepositories *bool                       `json:"members_can_create_repositories,omitempty"`
+	PullRequestCreationCap       *PullRequestCreationCap     `json:"pull_request_creation_cap,omitempty"`
+}
+
+// PullRequestCreationCap limits how many open pull requests a user without write
+// access may have at once. Enabled is required; other omitted fields keep their
+// current value in GitHub.
+type PullRequestCreationCap struct {
+	Enabled             *bool `json:"enabled,omitempty"`
+	MaxOpenPullRequests *int  `json:"max_open_pull_requests,omitempty"`
+	IncludeDrafts       *bool `json:"include_drafts,omitempty"`
+}
+
+// Validate checks that the cap is one GitHub would accept. A nil cap is valid.
+func (c *PullRequestCreationCap) Validate() error {
+	if c == nil {
+		return nil
+	}
+	if c.Enabled == nil {
+		return errors.New("pull_request_creation_cap: enabled is required")
+	}
+	if m := c.MaxOpenPullRequests; m != nil && (*m < 1 || *m > 1000) {
+		return fmt.Errorf("pull_request_creation_cap: max_open_pull_requests must be between 1 and 1000, got %d", *m)
+	}
+	return nil
 }
 
 // RepoCreateOptions declares options for creating new repos
@@ -81,6 +106,8 @@ type Repo struct {
 
 	// Collaborators is a map of username to their permission level for this repository
 	Collaborators map[string]github.RepoPermissionLevel `json:"collaborators,omitempty"`
+
+	PullRequestCreationCap *PullRequestCreationCap `json:"pull_request_creation_cap,omitempty"`
 
 	OnCreate *RepoCreateOptions `json:"on_create,omitempty"`
 }

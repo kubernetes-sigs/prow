@@ -519,6 +519,25 @@ func (r RepoUpdateRequest) Defined() bool {
 	return r.RepoRequest.Defined() || r.DefaultBranch != nil || r.Archived != nil
 }
 
+// PullRequestCreationCap is the limit on how many open pull requests a user
+// without write access may have at once, in a repo or across an org's public
+// repos.
+//
+// See https://docs.github.com/en/rest/interactions
+type PullRequestCreationCap struct {
+	Enabled             bool `json:"enabled"`
+	MaxOpenPullRequests int  `json:"max_open_pull_requests"`
+	IncludeDrafts       bool `json:"include_drafts"`
+}
+
+// PullRequestCreationCapRequest updates a pull request creation cap. Enabled is
+// always sent because GitHub requires it; nil fields keep their current value.
+type PullRequestCreationCapRequest struct {
+	Enabled             bool  `json:"enabled"`
+	MaxOpenPullRequests *int  `json:"max_open_pull_requests,omitempty"`
+	IncludeDrafts       *bool `json:"include_drafts,omitempty"`
+}
+
 // RepoPermissions describes which permission level an entity has in a
 // repo. At most one of the booleans here should be true.
 type RepoPermissions struct {

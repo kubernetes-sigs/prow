@@ -31,6 +31,9 @@ orgs:
     has_repository_projects: true
     default_repository_permission: read
     members_can_create_repositories: false
+    pull_request_creation_cap:
+      enabled: true
+      max_open_pull_requests: 20
 
     # org member settings
     members:
@@ -67,6 +70,14 @@ orgs:
         - node
         users:
         - anne
+
+    # repo settings
+    repos:
+      some-repo:
+        pull_request_creation_cap:
+          enabled: true
+          max_open_pull_requests: 5
+          include_drafts: true
   that-org:
     ...
 ```
@@ -78,6 +89,7 @@ This config will:
   * Allow projects to be created at the org and repo levels
   * Give everyone read access to repos by default
   * Disallow members from creating repositories
+  * Limit users without write access to 20 open pull requests across the org's public repos
 * Ensure the following memberships exist:
   * anne and bob are members, carl is an admin
 * Configure the node and another-team in the following manner:
@@ -87,6 +99,7 @@ This config will:
   * Similar things for another-team (details elided)
 * Ensure that the team has admin rights to `some-repo`, read access to `other-repo` and no other privileges
 * Assign the `security_manager` organization role to the `node` team and directly to `anne`
+* Limit users without write access to 5 open pull requests, including drafts, in `some-repo`
 
 Note that any fields missing from the config will not be managed by peribolos. So if description is missing from the org setting, the current value will remain.
 
@@ -103,6 +116,14 @@ The `roles` key assigns [custom organization roles] to teams and users. Role man
 * `--fix-org-roles` requires `--fix-teams`, because assignments are reconciled against the resolved team slugs.
 * Teams excluded via `--ignore-secret-teams`/`--ignore-enterprise-teams` are left alone: an ignored team that holds a role keeps it.
 * Roles are included in `--dump`. A dumped `roles` stanza is informational until you apply it with `--fix-org-roles`, at which point those roles become managed (and, per the rules above, a direct assignment that is not in the applied config would be removed).
+
+### Pull request creation caps
+
+`pull_request_creation_cap` limits how many open pull requests a user without write access may have at once. The org-level cap is applied by `--fix-org` and the repo-level cap by `--fix-repos`. In GitHub, a repo's cap overrides the org's.
+
+* `enabled` is required. To turn a cap off, set `enabled: false`; removing the block leaves the current cap in place.
+* `max_open_pull_requests` (1-1000) and `include_drafts` keep their current value in GitHub when omitted.
+* `--dump` includes only caps that are enabled, and skips archived repos.
 
 ### Initial seed
 

@@ -3681,6 +3681,72 @@ func TestUpdateRepo(t *testing.T) {
 	}
 }
 
+func TestPullRequestCreationCap(t *testing.T) {
+	levels := []struct {
+		name   string
+		path   string
+		get    func(c *client) (*PullRequestCreationCap, error)
+		update func(c *client, req PullRequestCreationCapRequest) error
+	}{
+		{
+			name: "repo",
+			path: "/repos/org/repo/interaction-limits/pulls/creation-cap",
+			get: func(c *client) (*PullRequestCreationCap, error) {
+				return c.GetRepoPullRequestCreationCap("org", "repo")
+			},
+			update: func(c *client, req PullRequestCreationCapRequest) error {
+				return c.UpdateRepoPullRequestCreationCap("org", "repo", req)
+			},
+		},
+		{
+			name: "org",
+			path: "/orgs/org/interaction-limits/pulls/creation-cap",
+			get:  func(c *client) (*PullRequestCreationCap, error) { return c.GetOrgPullRequestCreationCap("org") },
+			update: func(c *client, req PullRequestCreationCapRequest) error {
+				return c.UpdateOrgPullRequestCreationCap("org", req)
+			},
+		},
+	}
+	for _, level := range levels {
+		t.Run(level.name, func(t *testing.T) {
+			var requests []string
+			ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("could not read request body: %v", err)
+				}
+				requests = append(requests, strings.TrimSpace(fmt.Sprintf("%s %s %s", r.Method, r.URL.Path, b)))
+				fmt.Fprint(w, `{"enabled":true,"max_open_pull_requests":5,"include_drafts":true}`)
+			}))
+			defer ts.Close()
+			c := getClient(ts.URL)
+
+			got, err := level.get(c)
+			if err != nil {
+				t.Fatalf("unexpected get error: %v", err)
+			}
+			if want := (PullRequestCreationCap{Enabled: true, MaxOpenPullRequests: 5, IncludeDrafts: true}); *got != want {
+				t.Errorf("got cap %+v, want %+v", *got, want)
+			}
+			if err := level.update(c, PullRequestCreationCapRequest{Enabled: false, MaxOpenPullRequests: new(7)}); err != nil {
+				t.Errorf("unexpected update error: %v", err)
+			}
+			c.dry = true
+			if err := level.update(c, PullRequestCreationCapRequest{Enabled: true}); err != nil {
+				t.Errorf("unexpected dry-run update error: %v", err)
+			}
+
+			want := []string{
+				"GET " + level.path,
+				"PATCH " + level.path + ` {"enabled":false,"max_open_pull_requests":7}`,
+			}
+			if !reflect.DeepEqual(requests, want) {
+				t.Errorf("got requests %q, want %q", requests, want)
+			}
+		})
+	}
+}
+
 type fakeHttpClient struct {
 	received []*http.Request
 }
