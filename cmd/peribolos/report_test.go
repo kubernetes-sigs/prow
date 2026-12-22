@@ -508,6 +508,44 @@ func TestConfigureOrgRolesRecordsChanges(t *testing.T) {
 	}
 }
 
+// TestConfigureReposRecordsCapWithOtherFields verifies that a cap change and a
+// field change on one repo, made by separate API calls, yield a single entry.
+func TestConfigureReposRecordsCapWithOtherFields(t *testing.T) {
+	fc := makeFakeRepoClient(t, github.FullRepo{Repo: github.Repo{Name: "repo"}})
+	fc.caps = map[string]github.PullRequestCreationCap{"repo": {}}
+	cfg := org.Config{Repos: map[string]org.Repo{"repo": {
+		Description:            new("new"),
+		PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: new(true)},
+	}}}
+
+	report := newChangeReport(true)
+	if err := configureRepos(options{}, fc, fakeOrg, cfg, report); err != nil {
+		t.Fatalf("configureRepos: %v", err)
+	}
+	want := []change{{Kind: kindRepo, Org: fakeOrg, Target: "repo", Action: actionUpdate, ChangedFields: []string{"pull_request_creation_cap", "description"}}}
+	if diff := cmp.Diff(want, report.output().Changes); diff != "" {
+		t.Errorf("recorded changes mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestConfigureOrgMetaRecordsEditWhenCapFails verifies that a failed cap call
+// does not hide the metadata edit that was already applied.
+func TestConfigureOrgMetaRecordsEditWhenCapFails(t *testing.T) {
+	want := org.Metadata{
+		Company:                new("new"),
+		PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: new(true)},
+	}
+
+	report := newChangeReport(false)
+	if err := configureOrgMeta(&fakeOrgClient{}, fakeOrg, want, report); err == nil {
+		t.Error("expected the cap error to be returned")
+	}
+	wantChanges := []change{{Kind: kindOrgMeta, Org: fakeOrg, Target: fakeOrg, Action: actionUpdate, ChangedFields: []string{"company"}}}
+	if diff := cmp.Diff(wantChanges, report.output().Changes); diff != "" {
+		t.Errorf("recorded changes mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestChangedRepoFields verifies that changedRepoFields derives json field names
 // from the RepoUpdateRequest struct by reflection, including fields on the
 // embedded RepoRequest, so the report cannot drift from the struct definition.

@@ -474,6 +474,29 @@ func TestValidateRoles(t *testing.T) {
 	}
 }
 
+func TestPullRequestCreationCapValidate(t *testing.T) {
+	cases := []struct {
+		name    string
+		cap     *PullRequestCreationCap
+		wantErr bool
+	}{
+		{name: "unset"},
+		{name: "only enabled", cap: &PullRequestCreationCap{Enabled: new(false)}},
+		{name: "missing enabled", cap: &PullRequestCreationCap{MaxOpenPullRequests: new(5)}, wantErr: true},
+		{name: "lowest max", cap: &PullRequestCreationCap{Enabled: new(true), MaxOpenPullRequests: new(1)}},
+		{name: "max too low", cap: &PullRequestCreationCap{Enabled: new(true), MaxOpenPullRequests: new(0)}, wantErr: true},
+		{name: "highest max", cap: &PullRequestCreationCap{Enabled: new(true), MaxOpenPullRequests: new(1000)}},
+		{name: "max too high", cap: &PullRequestCreationCap{Enabled: new(true), MaxOpenPullRequests: new(1001)}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cap.Validate(); (err != nil) != tc.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestRepoUnmarshalYAML(t *testing.T) {
 	const configYAML = `
 orgs:

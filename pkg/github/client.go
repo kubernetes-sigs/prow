@@ -66,6 +66,8 @@ type OrganizationClient interface {
 	IsMember(org, user string) (bool, error)
 	GetOrg(name string) (*Organization, error)
 	EditOrg(name string, config Organization) (*Organization, error)
+	GetOrgPullRequestCreationCap(org string) (*PullRequestCreationCap, error)
+	UpdateOrgPullRequestCreationCap(org string, req PullRequestCreationCapRequest) error
 	ListOrgInvitations(org string) ([]OrgInvitation, error)
 	ListFailedOrgInvitations(org string) ([]OrgInvitation, error)
 	DeleteOrgInvitation(org string, invitationID int) error
@@ -221,6 +223,8 @@ type RepositoryClient interface {
 	ListRepoTeams(org, repo string) ([]Team, error)
 	CreateRepo(owner string, isUser bool, repo RepoCreateRequest) (*FullRepo, error)
 	UpdateRepo(owner, name string, repo RepoUpdateRequest) (*FullRepo, error)
+	GetRepoPullRequestCreationCap(org, repo string) (*PullRequestCreationCap, error)
+	UpdateRepoPullRequestCreationCap(org, repo string, req PullRequestCreationCapRequest) error
 	ListRepoInvitations(org, repo string) ([]CollaboratorRepoInvitation, error)
 }
 
@@ -1679,6 +1683,52 @@ func (c *client) EditOrg(name string, config Organization) (*Organization, error
 	return &retOrg, nil
 }
 
+// GetOrgPullRequestCreationCap returns the org's pull request creation cap.
+//
+// See https://docs.github.com/en/rest/interactions/orgs
+func (c *client) GetOrgPullRequestCreationCap(org string) (*PullRequestCreationCap, error) {
+	durationLogger := c.log("GetOrgPullRequestCreationCap", org)
+	defer durationLogger()
+
+	return c.getPullRequestCreationCap(org, fmt.Sprintf("/orgs/%s", org))
+}
+
+// UpdateOrgPullRequestCreationCap updates the org's pull request creation cap.
+//
+// See https://docs.github.com/en/rest/interactions/orgs
+func (c *client) UpdateOrgPullRequestCreationCap(org string, req PullRequestCreationCapRequest) error {
+	durationLogger := c.log("UpdateOrgPullRequestCreationCap", org, req)
+	defer durationLogger()
+
+	return c.updatePullRequestCreationCap(org, fmt.Sprintf("/orgs/%s", org), req)
+}
+
+// getPullRequestCreationCap reads the cap of the org or repo at parentPath.
+func (c *client) getPullRequestCreationCap(org, parentPath string) (*PullRequestCreationCap, error) {
+	var ret PullRequestCreationCap
+	if _, err := c.request(&request{
+		method:    http.MethodGet,
+		path:      parentPath + "/interaction-limits/pulls/creation-cap",
+		org:       org,
+		exitCodes: []int{200},
+	}, &ret); err != nil {
+		return nil, err
+	}
+	return &ret, nil
+}
+
+// updatePullRequestCreationCap updates the cap of the org or repo at parentPath.
+func (c *client) updatePullRequestCreationCap(org, parentPath string, req PullRequestCreationCapRequest) error {
+	_, err := c.request(&request{
+		method:      http.MethodPatch,
+		path:        parentPath + "/interaction-limits/pulls/creation-cap",
+		org:         org,
+		requestBody: &req,
+		exitCodes:   []int{200},
+	}, nil)
+	return err
+}
+
 // ListOrgInvitations lists pending invitations to th org.
 //
 // https://developer.github.com/v3/orgs/members/#list-pending-organization-invitations
@@ -2882,6 +2932,26 @@ func (c *client) UpdateRepo(owner, name string, repo RepoUpdateRequest) (*FullRe
 		exitCodes:   []int{200},
 	}, &retRepo)
 	return &retRepo, err
+}
+
+// GetRepoPullRequestCreationCap returns the repo's pull request creation cap.
+//
+// See https://docs.github.com/en/rest/interactions/repos
+func (c *client) GetRepoPullRequestCreationCap(org, repo string) (*PullRequestCreationCap, error) {
+	durationLogger := c.log("GetRepoPullRequestCreationCap", org, repo)
+	defer durationLogger()
+
+	return c.getPullRequestCreationCap(org, fmt.Sprintf("/repos/%s/%s", org, repo))
+}
+
+// UpdateRepoPullRequestCreationCap updates the repo's pull request creation cap.
+//
+// See https://docs.github.com/en/rest/interactions/repos
+func (c *client) UpdateRepoPullRequestCreationCap(org, repo string, req PullRequestCreationCapRequest) error {
+	durationLogger := c.log("UpdateRepoPullRequestCreationCap", org, repo, req)
+	defer durationLogger()
+
+	return c.updatePullRequestCreationCap(org, fmt.Sprintf("/repos/%s/%s", org, repo), req)
 }
 
 // GetRepos returns all repos in an org.

@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -1771,7 +1772,27 @@ func cmpLists(a, b []string) error {
 
 type fakeOrgClient struct {
 	current github.Organization
-	changed bool
+	// currentCap is nil when the org's cap cannot be read.
+	currentCap *github.PullRequestCreationCap
+	changed    bool
+}
+
+func (o *fakeOrgClient) GetOrgPullRequestCreationCap(org string) (*github.PullRequestCreationCap, error) {
+	if o.currentCap == nil {
+		return nil, errors.New("injected GetOrgPullRequestCreationCap error")
+	}
+	return o.currentCap, nil
+}
+
+func (o *fakeOrgClient) UpdateOrgPullRequestCreationCap(org string, req github.PullRequestCreationCapRequest) error {
+	if org == "fail-cap-update" {
+		return errors.New("injected UpdateOrgPullRequestCreationCap error")
+	}
+	o.currentCap.Enabled = req.Enabled
+	updateIfSet(&o.currentCap.MaxOpenPullRequests, req.MaxOpenPullRequests)
+	updateIfSet(&o.currentCap.IncludeDrafts, req.IncludeDrafts)
+	o.changed = true
+	return nil
 }
 
 func (o *fakeOrgClient) GetOrg(name string) (*github.Organization, error) {
@@ -1950,7 +1971,36 @@ func TestConfigureOrgMeta(t *testing.T) {
 		expected github.Organization
 		err      bool
 		change   bool
+
+		haveCap     *github.PullRequestCreationCap
+		expectedCap *github.PullRequestCreationCap
 	}{
+		{
+			name:        "cap diff causes change and keeps fields that are not configured",
+			want:        org.Metadata{PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes, MaxOpenPullRequests: new(20)}},
+			haveCap:     &github.PullRequestCreationCap{Enabled: true, MaxOpenPullRequests: 5, IncludeDrafts: true},
+			expectedCap: &github.PullRequestCreationCap{Enabled: true, MaxOpenPullRequests: 20, IncludeDrafts: true},
+			change:      true,
+		},
+		{
+			name:        "matching cap means no change",
+			want:        org.Metadata{PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes, MaxOpenPullRequests: new(20)}},
+			haveCap:     &github.PullRequestCreationCap{Enabled: true, MaxOpenPullRequests: 20, IncludeDrafts: true},
+			expectedCap: &github.PullRequestCreationCap{Enabled: true, MaxOpenPullRequests: 20, IncludeDrafts: true},
+		},
+		{
+			name:        "fail if the cap update fails",
+			orgName:     "fail-cap-update",
+			want:        org.Metadata{PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes}},
+			haveCap:     &github.PullRequestCreationCap{},
+			expectedCap: &github.PullRequestCreationCap{},
+			err:         true,
+		},
+		{
+			name: "invalid cap fails before any change",
+			want: org.Metadata{Company: &str, PullRequestCreationCap: &org.PullRequestCreationCap{MaxOpenPullRequests: new(20)}},
+			err:  true,
+		},
 		{
 			name:     "no want means no change",
 			have:     filled,
@@ -2076,7 +2126,8 @@ func TestConfigureOrgMeta(t *testing.T) {
 				tc.orgName = "whatever"
 			}
 			fc := fakeOrgClient{
-				current: tc.have,
+				current:    tc.have,
+				currentCap: tc.haveCap,
 			}
 			err := configureOrgMeta(&fc, tc.orgName, tc.want, nil)
 			switch {
@@ -2086,10 +2137,14 @@ func TestConfigureOrgMeta(t *testing.T) {
 				}
 			case tc.err:
 				t.Errorf("failed to receive error")
-			case tc.change != fc.changed:
-				t.Errorf("changed %t != expected %t", fc.changed, tc.change)
 			case !reflect.DeepEqual(fc.current, tc.expected):
 				t.Errorf("current %#v != expected %#v", fc.current, tc.expected)
+			}
+			if tc.change != fc.changed {
+				t.Errorf("changed %t != expected %t", fc.changed, tc.change)
+			}
+			if diff := cmp.Diff(tc.expectedCap, fc.currentCap); diff != "" {
+				t.Errorf("unexpected cap (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -3548,6 +3603,63 @@ func TestDumpOrgConfig(t *testing.T) {
 	}
 }
 
+func TestDumpPullRequestCreationCaps(t *testing.T) {
+	// "unreadable" comes first to show that later repos are still read.
+	repos := []github.FullRepo{
+		{Repo: github.Repo{Name: "unreadable"}},
+		{Repo: github.Repo{Name: "disabled"}},
+		{Repo: github.Repo{Name: "enabled"}},
+		{Repo: github.Repo{Name: "archived", Archived: true}},
+	}
+	caps := map[string]github.PullRequestCreationCap{
+		"org":      {Enabled: true, MaxOpenPullRequests: 20},
+		"disabled": {MaxOpenPullRequests: 5},
+		"enabled":  {Enabled: true, MaxOpenPullRequests: 5, IncludeDrafts: true},
+		"archived": {Enabled: true, MaxOpenPullRequests: 5},
+	}
+	cases := []struct {
+		name     string
+		capErrs  map[string]error
+		expected map[string]org.PullRequestCreationCap // keyed by org or repo name
+	}{
+		{
+			name: "dumps enabled caps",
+			expected: map[string]org.PullRequestCreationCap{
+				"org":     {Enabled: new(true), MaxOpenPullRequests: new(20), IncludeDrafts: new(false)},
+				"enabled": {Enabled: new(true), MaxOpenPullRequests: new(5), IncludeDrafts: new(true)},
+			},
+		},
+		{
+			name:    "a 404 omits only that cap",
+			capErrs: map[string]error{"org": github.NewNotFound(), "unreadable": github.NewNotFound()},
+			expected: map[string]org.PullRequestCreationCap{
+				"enabled": {Enabled: new(true), MaxOpenPullRequests: new(5), IncludeDrafts: new(true)},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := fakeDumpClient{name: "org", admins: []string{"admin"}, repos: repos, caps: caps, capErrs: tc.capErrs}
+			dumped, err := dumpOrgConfig(fc, "org", false, false, "")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			actual := map[string]org.PullRequestCreationCap{}
+			if c := dumped.PullRequestCreationCap; c != nil {
+				actual["org"] = *c
+			}
+			for name, repo := range dumped.Repos {
+				if c := repo.PullRequestCreationCap; c != nil {
+					actual[name] = *c
+				}
+			}
+			if diff := cmp.Diff(tc.expected, actual); diff != "" {
+				t.Errorf("unexpected dumped caps (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestDumpConfigRoundTripsEnterpriseMemberOnRegularTeam is the regression guard for the
 // review finding: an enterprise-team member who also has a direct membership and is on a
 // regular team must survive a dump -> apply round-trip. The dump keeps them in members:, so
@@ -3652,6 +3764,17 @@ type fakeDumpClient struct {
 	listRolesErr     error
 	teamsWithRoleErr map[int]error
 	usersWithRoleErr map[int]error
+	// caps and capErrs are keyed by org or repo name; an absent cap is disabled.
+	caps    map[string]github.PullRequestCreationCap
+	capErrs map[string]error
+}
+
+func (c fakeDumpClient) GetOrgPullRequestCreationCap(org string) (*github.PullRequestCreationCap, error) {
+	return new(c.caps[org]), c.capErrs[org]
+}
+
+func (c fakeDumpClient) GetRepoPullRequestCreationCap(org, repo string) (*github.PullRequestCreationCap, error) {
+	return new(c.caps[repo]), c.capErrs[repo]
 }
 
 func (c fakeDumpClient) GetOrgMembership(org, user string) (*github.OrgMembership, error) {
@@ -4264,6 +4387,28 @@ func TestConfigureTeamRepos(t *testing.T) {
 type fakeRepoClient struct {
 	t     *testing.T
 	repos map[string]github.FullRepo
+	// caps is keyed by repo name; reading a repo that is absent fails.
+	caps map[string]github.PullRequestCreationCap
+	// capCalls records the cap reads and updates, in order.
+	capCalls *[]string
+}
+
+func (f fakeRepoClient) GetRepoPullRequestCreationCap(org, repo string) (*github.PullRequestCreationCap, error) {
+	*f.capCalls = append(*f.capCalls, "get "+repo)
+	current, ok := f.caps[repo]
+	if !ok {
+		return nil, fmt.Errorf("injected GetRepoPullRequestCreationCap failure")
+	}
+	return &current, nil
+}
+
+func (f fakeRepoClient) UpdateRepoPullRequestCreationCap(org, repo string, req github.PullRequestCreationCapRequest) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	*f.capCalls = append(*f.capCalls, fmt.Sprintf("update %s %s", repo, body))
+	return nil
 }
 
 func (f fakeRepoClient) GetRepo(owner, name string) (github.FullRepo, error) {
@@ -4356,8 +4501,9 @@ func (f fakeRepoClient) UpdateRepo(owner, name string, want github.RepoUpdateReq
 
 func makeFakeRepoClient(t *testing.T, repos ...github.FullRepo) fakeRepoClient {
 	fc := fakeRepoClient{
-		repos: make(map[string]github.FullRepo, len(repos)),
-		t:     t,
+		repos:    make(map[string]github.FullRepo, len(repos)),
+		t:        t,
+		capCalls: new([]string),
 	}
 	for _, repo := range repos {
 		fc.repos[repo.Name] = repo
@@ -4401,10 +4547,87 @@ func TestConfigureRepos(t *testing.T) {
 		orgConfig       org.Config
 		orgNameOverride string
 		repos           []github.FullRepo
+		caps            map[string]github.PullRequestCreationCap
 
-		expectError   bool
-		expectedRepos []github.Repo
+		expectError      bool
+		expectedRepos    []github.Repo
+		expectedCapCalls []string
 	}{
+		{
+			description: "changed cap is updated",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				oldName: {PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes, MaxOpenPullRequests: new(5)}},
+			}},
+			repos:            []github.FullRepo{{Repo: oldRepo}},
+			caps:             map[string]github.PullRequestCreationCap{oldName: {Enabled: true, MaxOpenPullRequests: 10}},
+			expectedRepos:    []github.Repo{oldRepo},
+			expectedCapCalls: []string{"get old", `update old {"enabled":true,"max_open_pull_requests":5}`},
+		},
+		{
+			description: "matching cap is not updated",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				oldName: {PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes, MaxOpenPullRequests: new(5)}},
+			}},
+			repos:            []github.FullRepo{{Repo: oldRepo}},
+			caps:             map[string]github.PullRequestCreationCap{oldName: {Enabled: true, MaxOpenPullRequests: 5, IncludeDrafts: true}},
+			expectedRepos:    []github.Repo{oldRepo},
+			expectedCapCalls: []string{"get old"},
+		},
+		{
+			description: "disabled cap is not updated when only its other fields differ",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				oldName: {PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &no, MaxOpenPullRequests: new(5)}},
+			}},
+			repos:            []github.FullRepo{{Repo: oldRepo}},
+			caps:             map[string]github.PullRequestCreationCap{oldName: {MaxOpenPullRequests: 10}},
+			expectedRepos:    []github.Repo{oldRepo},
+			expectedCapCalls: []string{"get old"},
+		},
+		{
+			description: "cap on a new repo is set without reading it first",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				newName: {Description: &newDescription, PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes, IncludeDrafts: &yes}},
+			}},
+			expectedRepos:    []github.Repo{newRepo},
+			expectedCapCalls: []string{`update new {"enabled":true,"include_drafts":true}`},
+		},
+		{
+			description: "cap on a renamed repo is set under its previous name",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				newName: {Previously: []string{oldName}, PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes}},
+			}},
+			repos:            []github.FullRepo{{Repo: github.Repo{Name: oldName}}},
+			caps:             map[string]github.PullRequestCreationCap{oldName: {}},
+			expectedRepos:    []github.Repo{{Name: newName}},
+			expectedCapCalls: []string{"get old", `update old {"enabled":true}`},
+		},
+		{
+			description: "cap failure is propagated, but updates other fields",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				oldName: {Description: &updated, PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes}},
+			}},
+			repos:            []github.FullRepo{{Repo: github.Repo{Name: oldName, Description: "OLD"}}},
+			expectError:      true,
+			expectedRepos:    []github.Repo{{Name: oldName, Description: updated}},
+			expectedCapCalls: []string{"get old"},
+		},
+		{
+			description: "invalid cap makes no changes",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				oldName: {Description: &updated, PullRequestCreationCap: &org.PullRequestCreationCap{MaxOpenPullRequests: new(5)}},
+			}},
+			repos:         []github.FullRepo{{Repo: oldRepo}},
+			expectError:   true,
+			expectedRepos: []github.Repo{oldRepo},
+		},
+		{
+			description: "cap is skipped on an archived repo not configured as archived",
+			orgConfig: org.Config{Repos: map[string]org.Repo{
+				oldName: {PullRequestCreationCap: &org.PullRequestCreationCap{Enabled: &yes}},
+			}},
+			repos:         []github.FullRepo{{Repo: github.Repo{Name: oldName, Archived: true}}},
+			expectedRepos: []github.Repo{{Name: oldName, Archived: true}},
+		},
 		{
 			description:   "survives empty config",
 			expectedRepos: []github.Repo{},
@@ -4711,6 +4934,7 @@ func TestConfigureRepos(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
 			fc := makeFakeRepoClient(t, tc.repos...)
+			fc.caps = tc.caps
 			var err error
 			if len(tc.orgNameOverride) > 0 {
 				err = configureRepos(tc.opts, fc, tc.orgNameOverride, tc.orgConfig, nil)
@@ -4730,6 +4954,9 @@ func TestConfigureRepos(t *testing.T) {
 			}
 			if !reflect.DeepEqual(reposAfter, tc.expectedRepos) {
 				t.Errorf("%s: unexpected repos after configureRepos():\n%s", tc.description, cmp.Diff(reposAfter, tc.expectedRepos))
+			}
+			if diff := cmp.Diff(tc.expectedCapCalls, *fc.capCalls); diff != "" {
+				t.Errorf("unexpected cap calls (-want +got):\n%s", diff)
 			}
 		})
 	}

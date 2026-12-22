@@ -177,6 +177,8 @@ func main() {
 	}
 
 	if o.dump != "" {
+		// A dump only reads existing state, so a 404 is not worth retrying.
+		githubClient.SetMax404Retries(0)
 		ret, err := dumpOrgConfig(githubClient, o.dump, o.ignoreSecretTeams, o.ignoreEnterpriseTeams, o.github.AppID)
 		if err != nil {
 			logrus.WithError(err).Fatalf("Dump %s failed to collect current data.", o.dump)
@@ -275,6 +277,8 @@ func emitReport(f *os.File, report *changeReport) {
 
 type dumpClient interface {
 	GetOrg(name string) (*github.Organization, error)
+	GetOrgPullRequestCreationCap(org string) (*github.PullRequestCreationCap, error)
+	GetRepoPullRequestCreationCap(org, repo string) (*github.PullRequestCreationCap, error)
 	ListOrgMembers(org, role string) ([]github.TeamMember, error)
 	GetOrgMembership(org, user string) (*github.OrgMembership, error)
 	ListTeams(org string) ([]github.Team, error)
@@ -327,6 +331,12 @@ func dumpOrgConfig(client dumpClient, orgName string, ignoreSecretTeams bool, ig
 
 	if !runningAsAdmin {
 		return nil, fmt.Errorf("--dump must be run with admin:org scope token")
+	}
+
+	if current, err := client.GetOrgPullRequestCreationCap(orgName); err != nil {
+		logrus.WithError(err).Warnf("Failed to get pull request creation cap for %s; omitting it from dump", orgName)
+	} else {
+		out.Metadata.PullRequestCreationCap = dumpPullRequestCreationCap(current)
 	}
 
 	orgMembers, err := client.ListOrgMembers(orgName, github.RoleMember)
@@ -547,6 +557,14 @@ func dumpOrgConfig(client dumpClient, orgName string, ignoreSecretTeams bool, ig
 			logrus.WithError(err).Warnf("Failed to list direct collaborators for %s/%s", orgName, repo.Name)
 		} else if len(directCollabs) > 0 {
 			repoConfig.Collaborators = directCollabs
+		}
+
+		if !full.Archived {
+			if current, err := client.GetRepoPullRequestCreationCap(orgName, repo.Name); err != nil {
+				logrus.WithError(err).Warnf("Failed to get pull request creation cap for %s/%s; omitting it from dump", orgName, repo.Name)
+			} else {
+				repoConfig.PullRequestCreationCap = dumpPullRequestCreationCap(current)
+			}
 		}
 		out.Repos[full.Name] = repoConfig
 	}
@@ -1169,13 +1187,76 @@ func updateBool(have, want *bool) bool {
 	return true
 }
 
+// pullRequestCreationCapField names the cap in the change report's changed_fields.
+const pullRequestCreationCapField = "pull_request_creation_cap"
+
+// newPullRequestCreationCapRequest returns the request that brings current to the
+// wanted state, or nil when nothing needs to change. Only fields set in want are
+// compared. A nil current means the state is unknown, so a request is always needed.
+// want must have passed Validate.
+func newPullRequestCreationCapRequest(current *github.PullRequestCreationCap, want org.PullRequestCreationCap) *github.PullRequestCreationCapRequest {
+	if current != nil && *want.Enabled == current.Enabled {
+		// The other fields have no effect while the cap is disabled.
+		if !current.Enabled {
+			return nil
+		}
+		if setIfChanged(current.MaxOpenPullRequests, want.MaxOpenPullRequests) == nil &&
+			setIfChanged(current.IncludeDrafts, want.IncludeDrafts) == nil {
+			return nil
+		}
+	}
+	return &github.PullRequestCreationCapRequest{
+		Enabled:             *want.Enabled,
+		MaxOpenPullRequests: want.MaxOpenPullRequests,
+		IncludeDrafts:       want.IncludeDrafts,
+	}
+}
+
+// dumpPullRequestCreationCap returns the config for an enabled cap, or nil when
+// the cap is disabled.
+func dumpPullRequestCreationCap(current *github.PullRequestCreationCap) *org.PullRequestCreationCap {
+	if !current.Enabled {
+		return nil
+	}
+	return &org.PullRequestCreationCap{
+		Enabled:             &current.Enabled,
+		MaxOpenPullRequests: &current.MaxOpenPullRequests,
+		IncludeDrafts:       &current.IncludeDrafts,
+	}
+}
+
 type orgMetadataClient interface {
 	GetOrg(name string) (*github.Organization, error)
 	EditOrg(name string, org github.Organization) (*github.Organization, error)
+	GetOrgPullRequestCreationCap(org string) (*github.PullRequestCreationCap, error)
+	UpdateOrgPullRequestCreationCap(org string, req github.PullRequestCreationCapRequest) error
+}
+
+// configureOrgPullRequestCreationCap reconciles the org's cap and returns whether
+// it changed. A nil want is unmanaged and makes no API calls.
+func configureOrgPullRequestCreationCap(client orgMetadataClient, orgName string, want *org.PullRequestCreationCap) (bool, error) {
+	if want == nil {
+		return false, nil
+	}
+	current, err := client.GetOrgPullRequestCreationCap(orgName)
+	if err != nil {
+		return false, fmt.Errorf("failed to get %s pull request creation cap: %w", orgName, err)
+	}
+	req := newPullRequestCreationCapRequest(current, *want)
+	if req == nil {
+		return false, nil
+	}
+	if err := client.UpdateOrgPullRequestCreationCap(orgName, *req); err != nil {
+		return false, fmt.Errorf("failed to update %s pull request creation cap: %w", orgName, err)
+	}
+	return true, nil
 }
 
 // configureOrgMeta will update github to have the non-nil wanted metadata values.
 func configureOrgMeta(client orgMetadataClient, orgName string, want org.Metadata, report *changeReport) error {
+	if err := want.PullRequestCreationCap.Validate(); err != nil {
+		return fmt.Errorf("invalid %s metadata: %w", orgName, err)
+	}
 	cur, err := client.GetOrg(orgName)
 	if err != nil {
 		return fmt.Errorf("failed to get %s metadata: %w", orgName, err)
@@ -1205,9 +1286,14 @@ func configureOrgMeta(client orgMetadataClient, orgName string, want org.Metadat
 		if _, err := client.EditOrg(orgName, *cur); err != nil {
 			return fmt.Errorf("failed to edit %s metadata: %w", orgName, err)
 		}
+	}
+	capChanged, capErr := configureOrgPullRequestCreationCap(client, orgName, want.PullRequestCreationCap)
+	track(pullRequestCreationCapField, capChanged)
+	// Record before returning capErr: the metadata edit above has already applied.
+	if len(changed) > 0 {
 		report.record(change{Kind: kindOrgMeta, Org: orgName, Target: orgName, Action: actionUpdate, ChangedFields: changed})
 	}
-	return nil
+	return capErr
 }
 
 type inviteClient interface {
@@ -1358,6 +1444,32 @@ type repoClient interface {
 	GetRepos(orgName string, isUser bool) ([]github.Repo, error)
 	CreateRepo(owner string, isUser bool, repo github.RepoCreateRequest) (*github.FullRepo, error)
 	UpdateRepo(owner, name string, repo github.RepoUpdateRequest) (*github.FullRepo, error)
+	GetRepoPullRequestCreationCap(org, repo string) (*github.PullRequestCreationCap, error)
+	UpdateRepoPullRequestCreationCap(org, repo string, req github.PullRequestCreationCapRequest) error
+}
+
+// configureRepoPullRequestCreationCap reconciles the repo's cap and returns
+// whether it changed. A nil want is unmanaged and makes no API calls. A repo
+// created in this run is not read first, because in dry-run it does not exist.
+func configureRepoPullRequestCreationCap(client repoClient, orgName, repoName string, want *org.PullRequestCreationCap, created bool) (bool, error) {
+	if want == nil {
+		return false, nil
+	}
+	var current *github.PullRequestCreationCap
+	if !created {
+		var err error
+		if current, err = client.GetRepoPullRequestCreationCap(orgName, repoName); err != nil {
+			return false, fmt.Errorf("failed to get %s/%s pull request creation cap: %w", orgName, repoName, err)
+		}
+	}
+	req := newPullRequestCreationCapRequest(current, *want)
+	if req == nil {
+		return false, nil
+	}
+	if err := client.UpdateRepoPullRequestCreationCap(orgName, repoName, *req); err != nil {
+		return false, fmt.Errorf("failed to update %s/%s pull request creation cap: %w", orgName, repoName, err)
+	}
+	return true, nil
 }
 
 func newRepoCreateRequest(name string, definition org.Repo) github.RepoCreateRequest {
@@ -1393,6 +1505,9 @@ func validateRepos(repos map[string]org.Repo) error {
 	var dups []string
 
 	for wantName, repo := range repos {
+		if err := repo.PullRequestCreationCap.Validate(); err != nil {
+			return fmt.Errorf("invalid config for repo %s: %w", wantName, err)
+		}
 		toCheck := append([]string{wantName}, repo.Previously...)
 		for _, name := range toCheck {
 			normName := strings.ToLower(name)
@@ -1558,6 +1673,7 @@ func configureRepos(opt options, client repoClient, orgName string, orgConfig or
 			continue
 		}
 
+		isNew := existing == nil
 		if existing == nil {
 			if wantRepo.Archived != nil && *wantRepo.Archived {
 				repoLogger.Error("repo does not exist but is configured as archived: not creating")
@@ -1583,6 +1699,18 @@ func configureRepos(opt options, client repoClient, orgName string, orgConfig or
 				}
 			}
 			repoLogger.Info("repo exists, considering an update")
+			var changed []string
+			// Reconcile the cap before UpdateRepo, which may rename or archive the repo.
+			if existing.Archived {
+				if wantRepo.PullRequestCreationCap != nil {
+					repoLogger.Warn("repo is archived, skipping pull request creation cap")
+				}
+			} else if capChanged, err := configureRepoPullRequestCreationCap(client, orgName, existing.Name, wantRepo.PullRequestCreationCap, isNew); err != nil {
+				repoLogger.WithError(err).Error("failed to configure pull request creation cap")
+				allErrors = append(allErrors, err)
+			} else if capChanged {
+				changed = append(changed, pullRequestCreationCapField)
+			}
 			delta := newRepoUpdateRequest(*existing, wantName, wantRepo)
 			if deltaErrors := sanitizeRepoDelta(opt, &delta); len(deltaErrors) > 0 {
 				for _, err := range deltaErrors {
@@ -1596,8 +1724,11 @@ func configureRepos(opt options, client repoClient, orgName string, orgConfig or
 					repoLogger.WithError(err).Error("failed to update repository")
 					allErrors = append(allErrors, err)
 				} else {
-					report.record(change{Kind: kindRepo, Org: orgName, Target: wantName, Action: actionUpdate, ChangedFields: changedRepoFields(delta)})
+					changed = append(changed, changedRepoFields(delta)...)
 				}
+			}
+			if len(changed) > 0 {
+				report.record(change{Kind: kindRepo, Org: orgName, Target: wantName, Action: actionUpdate, ChangedFields: changed})
 			}
 		}
 	}
