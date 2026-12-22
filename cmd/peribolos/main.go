@@ -177,6 +177,8 @@ func main() {
 	}
 
 	if o.dump != "" {
+		// A dump only reads existing state, so a 404 is not worth retrying.
+		githubClient.SetMax404Retries(0)
 		ret, err := dumpOrgConfig(githubClient, o.dump, o.ignoreSecretTeams, o.ignoreEnterpriseTeams, o.github.AppID)
 		if err != nil {
 			logrus.WithError(err).Fatalf("Dump %s failed to collect current data.", o.dump)
@@ -523,7 +525,6 @@ func dumpOrgConfig(client dumpClient, orgName string, ignoreSecretTeams bool, ig
 	}
 	logrus.Debugf("Found %d repos", len(repos))
 	out.Repos = make(map[string]org.Repo, len(repos))
-	dumpRepoCaps := true
 	for _, repo := range repos {
 		full, err := client.GetRepo(orgName, repo.Name)
 		if err != nil {
@@ -558,17 +559,10 @@ func dumpOrgConfig(client dumpClient, orgName string, ignoreSecretTeams bool, ig
 			repoConfig.Collaborators = directCollabs
 		}
 
-		if dumpRepoCaps && !full.Archived {
-			current, err := client.GetRepoPullRequestCreationCap(orgName, repo.Name)
-			switch {
-			case github.IsNotFound(err):
-				// The API is likely unavailable, and the client retries every 404
-				// with backoff, so do not pay for that on each remaining repo.
-				logrus.WithError(err).Warnf("Pull request creation cap not found for %s/%s; omitting caps for it and all remaining repos from dump", orgName, repo.Name)
-				dumpRepoCaps = false
-			case err != nil:
+		if !full.Archived {
+			if current, err := client.GetRepoPullRequestCreationCap(orgName, repo.Name); err != nil {
 				logrus.WithError(err).Warnf("Failed to get pull request creation cap for %s/%s; omitting it from dump", orgName, repo.Name)
-			default:
+			} else {
 				repoConfig.PullRequestCreationCap = dumpPullRequestCreationCap(current)
 			}
 		}

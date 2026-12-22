@@ -3604,7 +3604,7 @@ func TestDumpOrgConfig(t *testing.T) {
 }
 
 func TestDumpPullRequestCreationCaps(t *testing.T) {
-	// "unreadable" comes first so that a 404 on it affects every later repo.
+	// "unreadable" comes first to show that later repos are still read.
 	repos := []github.FullRepo{
 		{Repo: github.Repo{Name: "unreadable"}},
 		{Repo: github.Repo{Name: "disabled"}},
@@ -3623,17 +3623,18 @@ func TestDumpPullRequestCreationCaps(t *testing.T) {
 		expected map[string]org.PullRequestCreationCap // keyed by org or repo name
 	}{
 		{
-			name:    "dumps enabled caps and tolerates read errors",
-			capErrs: map[string]error{"unreadable": github.NewForbidden()},
+			name: "dumps enabled caps",
 			expected: map[string]org.PullRequestCreationCap{
 				"org":     {Enabled: new(true), MaxOpenPullRequests: new(20), IncludeDrafts: new(false)},
 				"enabled": {Enabled: new(true), MaxOpenPullRequests: new(5), IncludeDrafts: new(true)},
 			},
 		},
 		{
-			name:     "stops reading repo caps after a 404",
-			capErrs:  map[string]error{"org": github.NewNotFound(), "unreadable": github.NewNotFound()},
-			expected: map[string]org.PullRequestCreationCap{},
+			name:    "a 404 omits only that cap",
+			capErrs: map[string]error{"org": github.NewNotFound(), "unreadable": github.NewNotFound()},
+			expected: map[string]org.PullRequestCreationCap{
+				"enabled": {Enabled: new(true), MaxOpenPullRequests: new(5), IncludeDrafts: new(true)},
+			},
 		},
 	}
 	for _, tc := range cases {
