@@ -17,6 +17,7 @@ limitations under the License.
 package clone
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -28,8 +29,10 @@ import (
 
 	prowapi "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
 	"sigs.k8s.io/prow/pkg/git/localgit"
+	"sigs.k8s.io/prow/pkg/github"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func TestPathForRefs(t *testing.T) {
@@ -1003,6 +1006,33 @@ func TestRunMergesInPartialClone(t *testing.T) {
 			merged, baseBlob := git(clone, "rev-parse", "HEAD:"+file), git(server, "rev-parse", mergeBase+":"+file)
 			if merged[:2] != baseBlob[:2] {
 				t.Errorf("fixture no longer triggers the bug: merged blob %s and merge-base blob %s have different first OID bytes", merged, baseBlob)
+			}
+		})
+	}
+}
+
+func TestRunFailsOnCredentialError(t *testing.T) {
+	testCases := []struct {
+		name           string
+		userGenerator  github.UserGenerator
+		tokenGenerator github.TokenGenerator
+	}{
+		{
+			name:          "user cannot be generated",
+			userGenerator: func() (string, error) { return "", errors.New("no user") },
+		},
+		{
+			name:           "token cannot be generated",
+			tokenGenerator: func(string) (string, error) { return "", errors.New("no token") },
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			refs := prowapi.Refs{Org: "org", Repo: "repo", BaseRef: "main"}
+			record := Run(refs, t.TempDir(), "", "", "", nil, testCase.userGenerator, testCase.tokenGenerator)
+			if diff := cmp.Diff(record, Record{Refs: refs, Failed: true}, cmpopts.IgnoreFields(Record{}, "Duration")); diff != "" {
+				t.Errorf("unexpected record (-got, +want):\n%s", diff)
 			}
 		})
 	}
