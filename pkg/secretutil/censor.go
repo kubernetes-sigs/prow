@@ -18,11 +18,14 @@ limitations under the License.
 package secretutil
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"strings"
 	"sync"
 
 	"go4.org/bytereplacer"
+	"gopkg.in/ini.v1"
 )
 
 // Censorer knows how to replace sensitive data from input.
@@ -98,7 +101,7 @@ func (c *ReloadingCensorer) Refresh(secrets ...string) {
 			largestSecret = len(s)
 		}
 	}
-	for _, secret := range secrets {
+	for _, secret := range expandStructuredSecrets(secrets) {
 		toEncode := []string{secret}
 		if trimmed := strings.TrimSpace(secret); trimmed != secret {
 			secret = trimmed
@@ -129,6 +132,124 @@ func (c *ReloadingCensorer) Refresh(secrets ...string) {
 	c.Replacer = bytereplacer.New(replacements...)
 	c.largestSecret = largestSecret
 	c.Unlock()
+}
+
+// expandStructuredSecrets returns the given secrets followed by the sensitive
+// values found in the ones that are JSON documents or INI files. A job that
+// prints just one field of such a file would otherwise leak it, since only the
+// complete file content was registered. Only values stored under a key that
+// looks sensitive (see sensitiveKey) are added, so that fields like a region,
+// a project ID or a username keep showing up in the logs. Secrets that are not
+// valid JSON or INI are returned unchanged.
+func expandStructuredSecrets(secrets []string) []string {
+	expanded := make([]string, 0, len(secrets))
+	for _, secret := range secrets {
+		expanded = append(expanded, secret)
+		if values, ok := jsonSensitiveValues(secret); ok {
+			expanded = append(expanded, values...)
+		} else {
+			expanded = append(expanded, iniSensitiveValues(secret)...)
+		}
+	}
+	return expanded
+}
+
+// sensitiveKeyParts are the substrings that mark a JSON or INI key as holding a
+// value worth censoring on its own.
+var sensitiveKeyParts = []string{"secret", "token", "pass", "pwd", "key", "auth", "cred", "private"}
+
+// sensitiveKey reports whether the value stored under the given key should be
+// censored on its own.
+func sensitiveKey(key string) bool {
+	key = strings.ToLower(key)
+	for _, part := range sensitiveKeyParts {
+		if strings.Contains(key, part) {
+			return true
+		}
+	}
+	return false
+}
+
+// sensitiveValue filters out values that are stored under a sensitive key but
+// are not secret themselves, such as the token_uri or auth_uri URLs of a GCP
+// service account key.
+func sensitiveValue(value string) bool {
+	value = strings.TrimSpace(value)
+	return value != "" && !strings.HasPrefix(value, "https://") && !strings.HasPrefix(value, "http://")
+}
+
+// jsonSensitiveValues returns the string values of a JSON object or array that
+// are stored under a sensitive key, either directly or in a list under it. Only
+// the key holding the value counts: the username in the "auths" object of a
+// .dockerconfigjson is not censored, its "password" and "auth" are. The second
+// return value is false if the input is not a JSON object or array.
+func jsonSensitiveValues(input string) ([]string, bool) {
+	trimmed := strings.TrimSpace(input)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	var parsed interface{}
+	if err := decoder.Decode(&parsed); err != nil || decoder.More() {
+		return nil, false
+	}
+	var values []string
+	var walk func(v interface{}, sensitive bool)
+	walk = func(v interface{}, sensitive bool) {
+		switch typed := v.(type) {
+		case string:
+			if sensitive && sensitiveValue(typed) {
+				values = append(values, typed)
+			}
+		case []interface{}:
+			for _, item := range typed {
+				walk(item, sensitive)
+			}
+		case map[string]interface{}:
+			for key, item := range typed {
+				walk(item, sensitiveKey(key))
+			}
+		}
+	}
+	walk(parsed, false)
+	return values, true
+}
+
+// iniSensitiveValues returns the values of an INI document that are stored
+// under a sensitive key, or nil if the input does not look like one: every
+// non-empty line has to be a comment, a section header or a key = value pair,
+// and there has to be a section header or more than one key, so that a single
+// line such as a base64 token with = padding is not taken for INI.
+func iniSensitiveValues(input string) []string {
+	var sections, keys int
+	for _, line := range strings.Split(input, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "", strings.HasPrefix(line, "#"), strings.HasPrefix(line, ";"):
+		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]"):
+			sections++
+		case strings.Contains(line, "=") && strings.TrimSpace(line[:strings.Index(line, "=")]) != "":
+			keys++
+		default:
+			return nil
+		}
+	}
+	if keys == 0 || (sections == 0 && keys < 2) {
+		return nil
+	}
+	cfg, err := ini.Load([]byte(input))
+	if err != nil {
+		return nil
+	}
+	var values []string
+	for _, section := range cfg.Sections() {
+		for _, key := range section.Keys() {
+			if sensitiveKey(key.Name()) && sensitiveValue(key.Value()) {
+				values = append(values, key.Value())
+			}
+		}
+	}
+	return values
 }
 
 // AdaptCensorer returns a func that censors without touching the input, to
