@@ -9,6 +9,10 @@ description: >
 
 New features added to each component:
 
+- *December 17, 2026* The `lifecycle` plugin accepts trusted GitHub Apps when closing
+    issues and pull requests. The new `lifecycle` section of `plugins.yaml` takes a
+    `trusted_apps` list of App usernames without the `[bot]` suffix, letting an
+    automation close what it owns without being an org member or a collaborator.
 - *August 20, 2026* The `trigger` plugin supports new `/test-manual-required` command. It starts all
     required presubmit jobs that can only be triggered manually: jobs with `always_run: false` (or unset)
     and neither `run_if_changed` nor `skip_if_only_changed` set. It excludes optional, automatically
