@@ -596,7 +596,12 @@ func TestCommandsForRefs(t *testing.T) {
 					cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"fetch", "--filter=blob:none", "https://github.com/org/repo.git", "master"}},
 					fetchRetries,
 				},
-				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "FETCH_HEAD"}},
+				promisorRetryCommand{
+					runnable: cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "FETCH_HEAD"}},
+					retries:  promisorFetchRetries,
+					dir:      "/go/src/github.com/org/repo",
+					recovery: retryRecoveryCheckout,
+				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"branch", "--force", "master", "FETCH_HEAD"}},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "master"}},
 			},
@@ -606,7 +611,12 @@ func TestCommandsForRefs(t *testing.T) {
 					fetchRetries,
 				},
 				bestEffortCommand{cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"merge-tree", "--write-tree", "HEAD", "FETCH_HEAD"}}},
-				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"merge", "--no-ff", "FETCH_HEAD"}, env: gitTimestampEnvs(fakeTimestamp + 1)},
+				promisorRetryCommand{
+					runnable: cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"merge", "--no-ff", "--no-stat", "FETCH_HEAD"}, env: gitTimestampEnvs(fakeTimestamp + 1)},
+					retries:  promisorFetchRetries,
+					dir:      "/go/src/github.com/org/repo",
+					recovery: retryRecoveryMerge,
+				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"submodule", "update", "--init", "--recursive"}},
 			},
 		},
@@ -628,7 +638,12 @@ func TestCommandsForRefs(t *testing.T) {
 					fetchRetries,
 				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"sparse-checkout", "set", "pkg/operator"}},
-				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "FETCH_HEAD"}},
+				promisorRetryCommand{
+					runnable: cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "FETCH_HEAD"}},
+					retries:  promisorFetchRetries,
+					dir:      "/go/src/github.com/org/repo",
+					recovery: retryRecoveryCheckout,
+				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"branch", "--force", "master", "FETCH_HEAD"}},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "master"}},
 			},
@@ -654,7 +669,12 @@ func TestCommandsForRefs(t *testing.T) {
 					fetchRetries,
 				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"sparse-checkout", "set", "Dockerfile", "Makefile"}},
-				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "FETCH_HEAD"}},
+				promisorRetryCommand{
+					runnable: cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "FETCH_HEAD"}},
+					retries:  promisorFetchRetries,
+					dir:      "/go/src/github.com/org/repo",
+					recovery: retryRecoveryCheckout,
+				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"branch", "--force", "master", "FETCH_HEAD"}},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "master"}},
 			},
@@ -684,7 +704,12 @@ func TestCommandsForRefs(t *testing.T) {
 					fetchRetries,
 				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"sparse-checkout", "set", "images/ci-operator/Dockerfile"}},
-				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "base-sha"}},
+				promisorRetryCommand{
+					runnable: cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "base-sha"}},
+					retries:  promisorFetchRetries,
+					dir:      "/go/src/github.com/org/repo",
+					recovery: retryRecoveryCheckout,
+				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"branch", "--force", "master", "base-sha"}},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"checkout", "master"}},
 			},
@@ -694,7 +719,12 @@ func TestCommandsForRefs(t *testing.T) {
 					fetchRetries,
 				},
 				bestEffortCommand{cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"merge-tree", "--write-tree", "HEAD", "pull-sha"}}},
-				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"merge", "--no-ff", "pull-sha"}, env: gitTimestampEnvs(fakeTimestamp + 1)},
+				promisorRetryCommand{
+					runnable: cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"merge", "--no-ff", "--no-stat", "pull-sha"}, env: gitTimestampEnvs(fakeTimestamp + 1)},
+					retries:  promisorFetchRetries,
+					dir:      "/go/src/github.com/org/repo",
+					recovery: retryRecoveryMerge,
+				},
 				cloneCommand{dir: "/go/src/github.com/org/repo", command: "git", args: []string{"submodule", "update", "--init", "--recursive"}},
 			},
 		},
@@ -858,7 +888,7 @@ func TestCommandsForRefs(t *testing.T) {
 		},
 	}
 
-	allow := cmp.AllowUnexported(retryCommand{}, bestEffortCommand{}, cloneCommand{})
+	allow := cmp.AllowUnexported(retryCommand{}, promisorRetryCommand{}, bestEffortCommand{}, cloneCommand{})
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			g := gitCtxForRefs(testCase.refs, testCase.dir, testCase.env, testCase.authUser, testCase.authToken)
@@ -1244,6 +1274,470 @@ func TestCloneCommandString(t *testing.T) {
 			want, got := tc.want, tc.cc.String()
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Errorf("mismatch. want(-), got(+):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestIsRetryablePromisorFetchError(t *testing.T) {
+	testCases := []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{
+			name: "github connection timeout during promisor fetch",
+			output: "fatal: unable to access 'https://github.com/kubernetes-sigs/kueue.git/': Connection timed out after 300096 milliseconds\n" +
+				"fatal: could not fetch c3404cdc4ab6ad30291c34409af97909ac8130d7 from promisor remote\n",
+			want: true,
+		},
+		{
+			name:   "http 503 during promisor fetch",
+			output: "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503\nfatal: could not fetch deadbeef from promisor remote\n",
+			want:   true,
+		},
+		{
+			name:   "generic upload-pack failure during promisor fetch",
+			output: "fatal: the remote end hung up unexpectedly\nfatal: could not fetch c3404cdc4ab6ad30291c34409af97909ac8130d7 from promisor remote\n",
+			want:   true,
+		},
+		{
+			name:   "git 2.54 not our ref is not retried",
+			output: "fatal: remote error: upload-pack: not our ref c3404cdc4ab6ad30291c34409af97909ac8130d7\nfatal: could not fetch c3404cdc4ab6ad30291c34409af97909ac8130d7 from promisor remote\n",
+			want:   false,
+		},
+		{
+			name:   "http 403 auth failure is not retried",
+			output: "fatal: unable to access 'https://github.com/org/repo.git/': The requested URL returned error: 403\nfatal: could not fetch deadbeef from promisor remote\n",
+			want:   false,
+		},
+		{
+			name:   "merge conflict is not retried",
+			output: "Auto-merging file.txt\nCONFLICT (content): Merge conflict in file.txt\nAutomatic merge failed; fix conflicts and then commit the result.\n",
+			want:   false,
+		},
+		{
+			name:   "bad ref is not retried",
+			output: "merge: does-not-exist - not something we can merge\n",
+			want:   false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryablePromisorFetchError(tc.output); got != tc.want {
+				t.Errorf("isRetryablePromisorFetchError() = %v, want %v (output: %q)", got, tc.want, tc.output)
+			}
+		})
+	}
+}
+
+type scriptedRunnable struct {
+	attempts int
+	fn       func(attempt int) (string, string, error)
+}
+
+func (s *scriptedRunnable) run() (string, string, error) {
+	s.attempts++
+	return s.fn(s.attempts)
+}
+
+func TestPromisorRetryCommandRecovery(t *testing.T) {
+	const promisorErrOut = "fatal: unable to access 'https://github.com/org/repo.git/': Connection timed out after 300096 milliseconds\nfatal: could not fetch c3404cdc4ab6ad30291c34409af97909ac8130d7 from promisor remote\n"
+
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	mustGit := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	setupMergeRepo := func(t *testing.T) (dir, baseHEAD, prSHA string) {
+		t.Helper()
+		dir = t.TempDir()
+		mustGit(t, dir, "init", "-b", "main")
+		mustGit(t, dir, "config", "user.name", "test")
+		mustGit(t, dir, "config", "user.email", "test@test.test")
+		if err := os.WriteFile(filepath.Join(dir, "base.txt"), []byte("base\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-m", "base")
+
+		mustGit(t, dir, "checkout", "-b", "pr")
+		if err := os.WriteFile(filepath.Join(dir, "pr.txt"), []byte("from pr\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-m", "pr")
+		prSHA = mustGit(t, dir, "rev-parse", "HEAD")
+
+		mustGit(t, dir, "checkout", "main")
+		if err := os.WriteFile(filepath.Join(dir, "main.txt"), []byte("from main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-m", "main")
+		baseHEAD = mustGit(t, dir, "rev-parse", "HEAD")
+		return dir, baseHEAD, prSHA
+	}
+
+	t.Run("merge partial failure clears MERGE_HEAD and untracked files before retry", func(t *testing.T) {
+		dir, _, prSHA := setupMergeRepo(t)
+		realMerge := cloneCommand{dir: dir, command: "git", args: []string{"merge", "--no-ff", "--no-stat", prSHA}}
+		runner := &scriptedRunnable{
+			fn: func(attempt int) (string, string, error) {
+				if attempt == 1 {
+					mustGit(t, dir, "merge", "--no-ff", "--no-commit", prSHA)
+					if err := os.WriteFile(filepath.Join(dir, "leftover.tmp"), []byte("dirty\n"), 0644); err != nil {
+						t.Fatal(err)
+					}
+					return realMerge.String(), promisorErrOut, fmt.Errorf("exit status 128")
+				}
+				return realMerge.run()
+			},
+		}
+		rc := promisorRetryCommand{
+			runnable: runner,
+			retries:  []time.Duration{time.Nanosecond},
+			dir:      dir,
+			recovery: retryRecoveryMerge,
+		}
+		_, out, err := rc.run()
+		if err != nil {
+			t.Fatalf("unexpected error: %v (output: %s)", err, out)
+		}
+		if runner.attempts != 2 {
+			t.Fatalf("expected 2 attempts, got %d", runner.attempts)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".git", "MERGE_HEAD")); !os.IsNotExist(err) {
+			t.Fatal("expected MERGE_HEAD to be cleared")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "leftover.tmp")); !os.IsNotExist(err) {
+			t.Fatal("expected untracked leftover file to be removed")
+		}
+		if status := mustGit(t, dir, "status", "--porcelain"); status != "" {
+			t.Fatalf("expected clean working tree, got:\n%s", status)
+		}
+	})
+
+	t.Run("merge already committed rewinds to pre-merge HEAD before retry", func(t *testing.T) {
+		dir, _, prSHA := setupMergeRepo(t)
+		realMerge := cloneCommand{dir: dir, command: "git", args: []string{"merge", "--no-ff", "--no-stat", prSHA}}
+		runner := &scriptedRunnable{
+			fn: func(attempt int) (string, string, error) {
+				if attempt == 1 {
+					if _, out, err := realMerge.run(); err != nil {
+						t.Fatalf("simulated initial merge failed: %v\n%s", err, out)
+					}
+					return realMerge.String(), promisorErrOut, fmt.Errorf("exit status 128")
+				}
+				return realMerge.run()
+			},
+		}
+		rc := promisorRetryCommand{
+			runnable: runner,
+			retries:  []time.Duration{time.Nanosecond},
+			dir:      dir,
+			recovery: retryRecoveryMerge,
+		}
+		_, out, err := rc.run()
+		if err != nil {
+			t.Fatalf("unexpected error: %v (output: %s)", err, out)
+		}
+		if runner.attempts != 2 {
+			t.Fatalf("expected 2 attempts, got %d", runner.attempts)
+		}
+		if strings.Contains(out, "Already up to date") {
+			t.Fatalf("retry reported Already up to date instead of re-running merge:\n%s", out)
+		}
+		if branch := mustGit(t, dir, "rev-parse", "--abbrev-ref", "HEAD"); branch != "main" {
+			t.Fatalf("expected HEAD to remain on main branch, got %q", branch)
+		}
+	})
+
+	t.Run("non-transient merge conflict fails without retrying", func(t *testing.T) {
+		dir, _, _ := setupMergeRepo(t)
+		runner := &scriptedRunnable{
+			fn: func(attempt int) (string, string, error) {
+				return "git merge --no-ff --no-stat pr", "CONFLICT (content): Merge conflict in base.txt\n", fmt.Errorf("exit status 1")
+			},
+		}
+		rc := promisorRetryCommand{
+			runnable: runner,
+			retries:  []time.Duration{time.Nanosecond, time.Nanosecond},
+			dir:      dir,
+			recovery: retryRecoveryMerge,
+		}
+		_, out, err := rc.run()
+		if err == nil {
+			t.Fatal("expected error for merge conflict")
+		}
+		if runner.attempts != 1 {
+			t.Fatalf("expected 1 attempt (no retry), got %d", runner.attempts)
+		}
+		if !strings.Contains(out, "CONFLICT") {
+			t.Fatalf("expected original conflict output, got %q", out)
+		}
+	})
+
+	t.Run("checkout on unborn HEAD recovers partial index and worktree before retry", func(t *testing.T) {
+		upstream := t.TempDir()
+		mustGit(t, upstream, "init", "-b", "main")
+		mustGit(t, upstream, "config", "user.name", "test")
+		mustGit(t, upstream, "config", "user.email", "test@test.test")
+		if err := os.WriteFile(filepath.Join(upstream, "file.txt"), []byte("hello\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, upstream, "add", ".")
+		mustGit(t, upstream, "commit", "-m", "init")
+		sha := mustGit(t, upstream, "rev-parse", "HEAD")
+
+		dir := t.TempDir()
+		mustGit(t, dir, "init", "-b", "main")
+		mustGit(t, dir, "fetch", upstream, sha)
+
+		realCheckout := cloneCommand{dir: dir, command: "git", args: []string{"checkout", "FETCH_HEAD"}}
+		runner := &scriptedRunnable{
+			fn: func(attempt int) (string, string, error) {
+				if attempt == 1 {
+					if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("partial\n"), 0644); err != nil {
+						t.Fatal(err)
+					}
+					mustGit(t, dir, "add", "file.txt")
+					mustGit(t, dir, "update-ref", "--no-deref", "HEAD", sha)
+					return realCheckout.String(), promisorErrOut, fmt.Errorf("exit status 128")
+				}
+				return realCheckout.run()
+			},
+		}
+		rc := promisorRetryCommand{
+			runnable: runner,
+			retries:  []time.Duration{time.Nanosecond},
+			dir:      dir,
+			recovery: retryRecoveryCheckout,
+		}
+		_, out, err := rc.run()
+		if err != nil {
+			t.Fatalf("unexpected error: %v (output: %s)", err, out)
+		}
+		if runner.attempts != 2 {
+			t.Fatalf("expected 2 attempts, got %d", runner.attempts)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "file.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "hello\n" {
+			t.Fatalf("expected checked-out content %q, got %q", "hello\n", string(got))
+		}
+	})
+}
+
+// TestRunPromisorRetryInPartialClone runs real git through Run() with a flaky
+// git-upload-pack wrapper injected via remote.<cloneURI>.uploadpack to verify
+// end-to-end recovery from transient lazy promisor fetch failures during
+// checkout and merge.
+func TestRunPromisorRetryInPartialClone(t *testing.T) {
+	const (
+		org  = "org"
+		repo = "repo"
+	)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	origRetries := promisorFetchRetries
+	promisorFetchRetries = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() {
+		promisorFetchRetries = origRetries
+	})
+
+	// Keep wrapper scripts in a directory with no spaces in its path so git's
+	// remote.<url>.uploadpack execution does not split on spaces.
+	wrapperRoot := t.TempDir()
+
+	testCases := []struct {
+		name           string
+		refs           prowapi.Refs
+		withPR         bool
+		failUploadCall int
+		wantCalls      int
+		wantFiles      map[string]string
+		wantAbsent     []string
+	}{
+		{
+			name:           "checkout_lazy_fetch",
+			refs:           prowapi.Refs{BloblessFetch: new(true), SkipFetchHead: true},
+			withPR:         false,
+			failUploadCall: 2,
+			wantCalls:      3,
+			wantFiles: map[string]string{
+				"inside/base.txt":    "base\n",
+				"inside/deleted.txt": "to be deleted\n",
+			},
+		},
+		{
+			name:           "blobless_merge_lazy_fetch",
+			refs:           prowapi.Refs{BloblessFetch: new(true), SkipFetchHead: true},
+			withPR:         true,
+			failUploadCall: 4,
+			wantCalls:      5,
+			wantFiles: map[string]string{
+				"inside/base.txt": "base\n",
+				"inside/main.txt": "main\n",
+				"inside/pr.txt":   "pr\n",
+				"outside/out.txt": "pr outside\n",
+			},
+			wantAbsent: []string{"inside/deleted.txt"},
+		},
+		{
+			name:           "sparse_merge_lazy_fetch",
+			refs:           prowapi.Refs{SparseCheckoutFiles: []string{"inside"}},
+			withPR:         true,
+			failUploadCall: 4,
+			wantCalls:      5,
+			wantFiles: map[string]string{
+				"inside/base.txt": "base\n",
+				"inside/main.txt": "main\n",
+				"inside/pr.txt":   "pr\n",
+			},
+			wantAbsent: []string{"inside/deleted.txt", "outside/out.txt"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			lg, c, err := localgit.NewV2()
+			if err != nil {
+				t.Fatalf("Making local git repo: %v", err)
+			}
+			defer func() {
+				if err := lg.Clean(); err != nil {
+					t.Errorf("Error cleaning LocalGit: %v", err)
+				}
+				if err := c.Clean(); err != nil {
+					t.Errorf("Error cleaning Client: %v", err)
+				}
+			}()
+			lg.InitialBranch = "main"
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			git := func(dir string, args ...string) string {
+				t.Helper()
+				cmd := exec.Command("git", args...)
+				cmd.Dir = dir
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+				}
+				return strings.TrimSpace(string(out))
+			}
+
+			check(lg.MakeFakeRepo(org, repo))
+			server := filepath.Join(lg.Dir, org, repo)
+			git(server, "config", "uploadpack.allowFilter", "true")
+			git(server, "config", "uploadpack.allowAnySHA1InWant", "true")
+			check(lg.AddCommit(org, repo, map[string][]byte{
+				"inside/base.txt":    []byte("base\n"),
+				"inside/deleted.txt": []byte("to be deleted\n"),
+				"outside/out.txt":    []byte("base outside\n"),
+			}))
+
+			var pulls []prowapi.Pull
+			if tc.withPR {
+				check(lg.CheckoutNewBranch(org, repo, "pr"))
+				git(server, "rm", "inside/deleted.txt")
+				check(lg.AddCommit(org, repo, map[string][]byte{
+					"inside/pr.txt":   []byte("pr\n"),
+					"outside/out.txt": []byte("pr outside\n"),
+				}))
+				pulls = []prowapi.Pull{{Number: 1, SHA: git(server, "rev-parse", "HEAD")}}
+				check(lg.Checkout(org, repo, "main"))
+				check(lg.AddCommit(org, repo, map[string][]byte{
+					"inside/main.txt": []byte("main\n"),
+				}))
+			}
+
+			cloneURI := "file://" + server
+			countFile := filepath.Join(wrapperRoot, tc.name+".count")
+			wrapperPath := filepath.Join(wrapperRoot, tc.name+"-upload-pack.sh")
+			script := fmt.Sprintf(`#!/bin/sh
+count_file=%q
+fail_call=%d
+count=0
+if [ -f "$count_file" ]; then
+  read -r count < "$count_file"
+fi
+count=$((count + 1))
+printf '%%s\n' "$count" > "$count_file"
+if [ "$count" -eq "$fail_call" ]; then
+  echo "fatal: simulated transient upload-pack timeout" >&2
+  exit 1
+fi
+exec git upload-pack "$@"
+`, countFile, tc.failUploadCall)
+			check(os.WriteFile(wrapperPath, []byte(script), 0755))
+
+			refs := tc.refs
+			refs.Org, refs.Repo = org, repo
+			refs.BaseRef, refs.BaseSHA = "main", git(server, "rev-parse", "HEAD")
+			refs.CloneURI = cloneURI
+			refs.SkipSubmodules = true
+			refs.Pulls = pulls
+
+			// Pass GIT_CONFIG_* via Run's env slice (along with PATH and config
+			// isolation vars) because git merge sets cmd.Env directly and stops
+			// inheriting t.Setenv values.
+			env := []string{
+				"PATH=" + os.Getenv("PATH"),
+				"GIT_CONFIG_GLOBAL=" + os.DevNull,
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_COUNT=1",
+				"GIT_CONFIG_KEY_0=remote." + cloneURI + ".uploadpack",
+				"GIT_CONFIG_VALUE_0=" + wrapperPath,
+			}
+
+			srcRoot := t.TempDir()
+			record := Run(refs, srcRoot, "test", "test@test.test", "", env, nil, nil)
+			if record.Failed {
+				t.Fatalf("clone failed:\n%s", FormatRecord(record))
+			}
+
+			countBytes, err := os.ReadFile(countFile)
+			check(err)
+			if got := strings.TrimSpace(string(countBytes)); got != fmt.Sprintf("%d", tc.wantCalls) {
+				t.Errorf("upload-pack call count = %s, want %d\n%s", got, tc.wantCalls, FormatRecord(record))
+			}
+
+			cloneDir := PathForRefs(srcRoot, refs)
+			for relPath, wantContent := range tc.wantFiles {
+				gotBytes, err := os.ReadFile(filepath.Join(cloneDir, relPath))
+				if err != nil {
+					t.Errorf("reading %s: %v", relPath, err)
+					continue
+				}
+				if string(gotBytes) != wantContent {
+					t.Errorf("%s content = %q, want %q", relPath, string(gotBytes), wantContent)
+				}
+			}
+			for _, relPath := range tc.wantAbsent {
+				if _, err := os.Stat(filepath.Join(cloneDir, relPath)); !os.IsNotExist(err) {
+					t.Errorf("expected %s to be absent, stat err = %v", relPath, err)
+				}
+			}
+			if status := git(cloneDir, "status", "--porcelain"); status != "" {
+				t.Errorf("expected clean working tree, got:\n%s", status)
 			}
 		})
 	}

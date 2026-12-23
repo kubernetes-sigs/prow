@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -209,6 +210,13 @@ var (
 		15 * time.Second,
 		30 * time.Second,
 	}
+
+	// promisorFetchRetries uses a small retry budget because each lazy promisor
+	// fetch connect timeout can take ~5 minutes on a hard outage.
+	promisorFetchRetries = []time.Duration{
+		2 * time.Second,
+		5 * time.Second,
+	}
 )
 
 func (g *gitCtx) gitFetch(fetchArgs ...string) retryCommand {
@@ -218,6 +226,16 @@ func (g *gitCtx) gitFetch(fetchArgs ...string) retryCommand {
 	return retryCommand{
 		runnable: g.gitCommand(args...),
 		retries:  fetchRetries,
+	}
+}
+
+func (g *gitCtx) gitPromisorRetry(cmd cloneCommand, recovery retryRecoveryMode) promisorRetryCommand {
+	return promisorRetryCommand{
+		runnable: cmd,
+		retries:  promisorFetchRetries,
+		dir:      g.cloneDir,
+		env:      g.env,
+		recovery: recovery,
 	}
 }
 
@@ -249,8 +267,9 @@ func (g *gitCtx) commandsForBaseRef(refs prowapi.Refs, gitUserName, gitUserEmail
 	if cloneDepth > 0 {
 		depthArgs = append(depthArgs, "--depth", strconv.Itoa(cloneDepth))
 	}
+	partialClone := isPartialClone(refs)
 	var filterArgs []string
-	if (refs.BloblessFetch != nil && *refs.BloblessFetch) || sparseCheckoutSet {
+	if partialClone {
 		filterArgs = append(filterArgs, "--filter=blob:none")
 	}
 
@@ -295,7 +314,12 @@ func (g *gitCtx) commandsForBaseRef(refs prowapi.Refs, gitUserName, gitUserEmail
 	// are on the branch we are syncing, we check out the SHA
 	// first and reset the branch second, then check out the
 	// branch we just reset to be in the correct final state
-	commands = append(commands, g.gitCommand("checkout", target))
+	checkoutCmd := g.gitCommand("checkout", target)
+	if partialClone {
+		commands = append(commands, g.gitPromisorRetry(checkoutCmd, retryRecoveryCheckout))
+	} else {
+		commands = append(commands, checkoutCmd)
+	}
 	commands = append(commands, g.gitCommand("branch", "--force", refs.BaseRef, target))
 	commands = append(commands, g.gitCommand("checkout", refs.BaseRef))
 
@@ -304,6 +328,10 @@ func (g *gitCtx) commandsForBaseRef(refs prowapi.Refs, gitUserName, gitUserEmail
 
 func isSparseCheckoutSet(refs prowapi.Refs) bool {
 	return len(refs.SparseCheckoutFiles) > 0
+}
+
+func isPartialClone(refs prowapi.Refs) bool {
+	return (refs.BloblessFetch != nil && *refs.BloblessFetch) || isSparseCheckoutSet(refs)
 }
 
 // gitHeadTimestamp returns the timestamp of the HEAD commit as seconds from the
@@ -354,7 +382,7 @@ func (g *gitCtx) gitRevParse() (string, error) {
 // set of base and pull refs are used.
 func (g *gitCtx) commandsForPullRefs(refs prowapi.Refs, fakeTimestamp int) []runnable {
 	var commands []runnable
-	partialClone := (refs.BloblessFetch != nil && *refs.BloblessFetch) || isSparseCheckoutSet(refs)
+	partialClone := isPartialClone(refs)
 	for _, prRef := range refs.Pulls {
 		var fetchArgs []string
 		if partialClone {
@@ -385,9 +413,21 @@ func (g *gitCtx) commandsForPullRefs(refs prowapi.Refs, fakeTimestamp int) []run
 			commands = append(commands, bestEffortCommand{g.gitCommand("merge-tree", "--write-tree", "HEAD", prCheckout)})
 		}
 		fakeTimestamp++
-		gitMergeCommand := g.gitCommand("merge", "--no-ff", prCheckout)
+		mergeArgs := []string{"merge", "--no-ff"}
+		if partialClone {
+			// Avoid a post-commit promisor fetch for out-of-cone diffstat blobs
+			// in sparse/partial clones, which can fail after HEAD has advanced
+			// while MERGE_HEAD is still on disk.
+			mergeArgs = append(mergeArgs, "--no-stat")
+		}
+		mergeArgs = append(mergeArgs, prCheckout)
+		gitMergeCommand := g.gitCommand(mergeArgs...)
 		gitMergeCommand.env = append(gitMergeCommand.env, gitTimestampEnvs(fakeTimestamp)...)
-		commands = append(commands, gitMergeCommand)
+		if partialClone {
+			commands = append(commands, g.gitPromisorRetry(gitMergeCommand, retryRecoveryMerge))
+		} else {
+			commands = append(commands, gitMergeCommand)
+		}
 	}
 
 	if !refs.SkipSubmodules {
@@ -419,6 +459,151 @@ func (rc retryCommand) run() (string, string, error) {
 		}
 	}
 	return cmd, out, err
+}
+
+type retryRecoveryMode int
+
+const (
+	retryRecoveryCheckout retryRecoveryMode = iota
+	retryRecoveryMerge
+)
+
+var promisorFetchErrorPattern = regexp.MustCompile(`(?i)fatal: could not fetch [0-9a-f]+ from promisor remote`)
+
+// promisorRetryCommand retries partial-clone commands that fail during a lazy
+// promisor remote fetch, restoring git repository state before each retry.
+type promisorRetryCommand struct {
+	runnable
+	retries  []time.Duration
+	dir      string
+	env      []string
+	recovery retryRecoveryMode
+}
+
+func (c promisorRetryCommand) git(args ...string) cloneCommand {
+	return cloneCommand{
+		dir:     c.dir,
+		env:     c.env,
+		command: "git",
+		args:    args,
+	}
+}
+
+func (c promisorRetryCommand) run() (string, string, error) {
+	var (
+		preHEAD    string
+		hasPreHEAD bool
+		preSymRef  string
+	)
+	if _, headOut, headErr := c.git("rev-parse", "--verify", "HEAD").run(); headErr == nil {
+		preHEAD = strings.TrimSpace(headOut)
+		hasPreHEAD = preHEAD != ""
+	} else if c.recovery == retryRecoveryCheckout {
+		// Initial checkout runs on an unborn HEAD; record its symbolic ref so
+		// we can restore unborn state if checkout partially mutated HEAD.
+		if _, symOut, symErr := c.git("symbolic-ref", "HEAD").run(); symErr == nil {
+			preSymRef = strings.TrimSpace(symOut)
+		}
+	}
+
+	cmd, out, err := c.runnable.run()
+	if err == nil || !isRetryablePromisorFetchError(out) {
+		return cmd, out, err
+	}
+
+	for _, dur := range c.retries {
+		if recErr := c.recoverState(preHEAD, hasPreHEAD, preSymRef); recErr != nil {
+			logrus.WithError(recErr).WithField("command", cmd).Warn("Failed to recover git state before retry; aborting retries")
+			return cmd, out, err
+		}
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"sleep":   dur,
+			"command": cmd,
+		}).Info("Retrying after promisor fetch failure")
+		time.Sleep(dur)
+
+		cmd, out, err = c.runnable.run()
+		if err == nil || !isRetryablePromisorFetchError(out) {
+			return cmd, out, err
+		}
+	}
+	return cmd, out, err
+}
+
+func (c promisorRetryCommand) recoverState(preHEAD string, hasPreHEAD bool, preSymRef string) error {
+	switch c.recovery {
+	case retryRecoveryMerge:
+		if !hasPreHEAD {
+			return fmt.Errorf("cannot recover merge state: pre-merge HEAD is unknown")
+		}
+		// Reset to the SHA recorded before the merge rather than HEAD:
+		// - restores files already unlinked by an early failed merge
+		// - clears MERGE_HEAD/MERGE_MSG from a partially completed merge
+		// - rewinds HEAD if the merge commit was already written
+		if _, out, err := c.git("reset", "--hard", preHEAD).run(); err != nil {
+			return fmt.Errorf("git reset --hard %s: %w (output: %s)", preHEAD, err, out)
+		}
+		if _, out, err := c.git("clean", "-ffdx").run(); err != nil {
+			return fmt.Errorf("git clean -ffdx: %w (output: %s)", err, out)
+		}
+		return nil
+
+	case retryRecoveryCheckout:
+		if hasPreHEAD {
+			if _, out, err := c.git("reset", "--hard", preHEAD).run(); err != nil {
+				return fmt.Errorf("git reset --hard %s: %w (output: %s)", preHEAD, err, out)
+			}
+			if _, out, err := c.git("clean", "-ffdx").run(); err != nil {
+				return fmt.Errorf("git clean -ffdx: %w (output: %s)", err, out)
+			}
+			return nil
+		}
+		// Unborn HEAD recovery for the initial base checkout after git init/fetch.
+		if _, _, postHeadErr := c.git("rev-parse", "--verify", "HEAD").run(); postHeadErr == nil {
+			if preSymRef == "" {
+				return fmt.Errorf("cannot restore unborn HEAD after partial checkout")
+			}
+			if _, out, err := c.git("symbolic-ref", "HEAD", preSymRef).run(); err != nil {
+				return fmt.Errorf("git symbolic-ref HEAD %s: %w (output: %s)", preSymRef, err, out)
+			}
+		}
+		if _, out, err := c.git("read-tree", "--empty").run(); err != nil {
+			return fmt.Errorf("git read-tree --empty: %w (output: %s)", err, out)
+		}
+		if _, out, err := c.git("clean", "-ffdx").run(); err != nil {
+			return fmt.Errorf("git clean -ffdx: %w (output: %s)", err, out)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown retry recovery mode: %d", c.recovery)
+	}
+}
+
+func isRetryablePromisorFetchError(output string) bool {
+	if !promisorFetchErrorPattern.MatchString(output) {
+		return false
+	}
+
+	// Do not retry deterministic remote rejections (such as git 2.54 "not our
+	// ref" or auth/404 failures) even though git also logs the promisor line.
+	lower := strings.ToLower(output)
+	nonTransientMarkers := []string{
+		"not our ref",
+		"authentication failed",
+		"could not read username",
+		"repository not found",
+		"permission denied",
+		"returned error: 401",
+		"returned error: 403",
+		"returned error: 404",
+	}
+	for _, marker := range nonTransientMarkers {
+		if strings.Contains(lower, marker) {
+			return false
+		}
+	}
+	return true
 }
 
 // bestEffortCommand runs a command whose failure must not fail the clone. Its
