@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"strconv"
 
 	"github.com/sirupsen/logrus"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -119,11 +121,26 @@ func getPreOrPostSpec[p preOrPostsubmit](jobGetter func(string) []p, creator fun
 	}
 
 	prowJobSpec := creator(*result, *refs)
-	return &prowJobSpec, (*result).GetLabels(), (*result).GetAnnotations(), nil
+	// Callers add to these maps, so return copies and not the maps of the loaded config.
+	return &prowJobSpec, maps.Clone((*result).GetLabels()), maps.Clone((*result).GetAnnotations()), nil
 }
 
 func getPresubmitSpec(cfg config.Getter, name string, refs *prowapi.Refs, labels map[string]string) (*prowapi.ProwJobSpec, map[string]string, map[string]string, error) {
-	return getPreOrPostSpec(cfg().GetPresubmitsStatic, pjutil.PresubmitSpec, name, refs, labels)
+	var optional bool
+	creator := func(p config.Presubmit, refs prowapi.Refs) prowapi.ProwJobSpec {
+		optional = p.Optional
+		return pjutil.PresubmitSpec(p, refs)
+	}
+	spec, jobLabels, annotations, err := getPreOrPostSpec(cfg().GetPresubmitsStatic, creator, name, refs, labels)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if jobLabels == nil {
+		jobLabels = make(map[string]string)
+	}
+	// The spec does not carry Optional, so set the label like pjutil.NewPresubmit does.
+	jobLabels[kube.IsOptionalLabel] = strconv.FormatBool(optional)
+	return spec, jobLabels, annotations, nil
 }
 
 func getPostsubmitSpec(cfg config.Getter, name string, refs *prowapi.Refs, labels map[string]string) (*prowapi.ProwJobSpec, map[string]string, map[string]string, error) {
@@ -144,7 +161,7 @@ func getPeriodicSpec(cfg config.Getter, name string) (*prowapi.ProwJobSpec, map[
 		return nil, nil, nil, fmt.Errorf("failed to find associated periodic job %q", name)
 	}
 	prowJobSpec := pjutil.PeriodicSpec(*periodicJob)
-	return &prowJobSpec, periodicJob.Labels, periodicJob.Annotations, nil
+	return &prowJobSpec, maps.Clone(periodicJob.Labels), maps.Clone(periodicJob.Annotations), nil
 }
 
 func getProwJobSpec(pjType prowapi.ProwJobType, cfg config.Getter, name string, refs *prowapi.Refs, labels map[string]string) (*prowapi.ProwJobSpec, map[string]string, map[string]string, error) {
