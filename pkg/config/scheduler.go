@@ -50,4 +50,7 @@ type ExternalScheduling struct {
 	URL string `json:"url,omitempty"`
 	// Cache is the cache configuration for the external scheduling strategy
 	Cache ExternalSchedulingCache `json:"cache,omitempty"`
+	// FallbackConfigMap names a ConfigMap in prowjob_namespace with a clusters.yaml list
+	// of cluster aliases to use when the external scheduler has no assignment.
+	FallbackConfigMap string `json:"fallback_config_map,omitempty"`
 }

@@ -35,22 +35,23 @@ import (
 const ControllerName = "scheduler"
 
 func Add(mgr controllerruntime.Manager, cfg config.Getter, numWorkers int) error {
-	predicates := predicate.NewPredicateFuncs(func(object client.Object) bool {
-		pj, isPJ := object.(*prowv1.ProwJob)
-		return isPJ && pj.Status.State == prowv1.SchedulingState
-	})
-
-	reconciler := NewReconciler(mgr.GetClient(), cfg, strategy.Get)
+	factory := strategy.Factory{FallbackReader: mgr.GetAPIReader()}
+	reconciler := NewReconciler(mgr.GetClient(), cfg, factory.Get)
 	if err := controllerruntime.NewControllerManagedBy(mgr).
 		Named(ControllerName).
 		For(&prowv1.ProwJob{}).
-		WithEventFilter(predicates).
+		WithEventFilter(predicate.NewPredicateFuncs(needsScheduling)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: numWorkers}).
 		Complete(reconciler); err != nil {
 		return fmt.Errorf("failed to construct controller: %w", err)
 	}
 
 	return nil
+}
+
+func needsScheduling(object client.Object) bool {
+	pj, isPJ := object.(*prowv1.ProwJob)
+	return isPJ && pj.Status.State == prowv1.SchedulingState
 }
 
 type StrategyGetter func(cfg *config.Config, log *logrus.Entry) strategy.Interface
