@@ -18,7 +18,6 @@ package clonerefs
 
 import (
 	"crypto/md5"
-	"crypto/rsa"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -75,25 +74,17 @@ func (o *Options) createRecords() []clone.Record {
 		}
 	}
 	if o.GitHubAppID != "" && o.GitHubAppPrivateKeyFile != "" {
-		if err := secret.Add(o.GitHubAppPrivateKeyFile); err != nil {
-			logrus.WithError(err).Error("Failed to read GitHub App private key file.")
+		privateKey, err := secret.AddWithParser(o.GitHubAppPrivateKeyFile, jwt.ParseRSAPrivateKeyFromPEM)
+		if err != nil {
+			logrus.WithError(err).Error("Failed to load GitHub App private key file.")
 			rec.Failed = true
 			return []clone.Record{rec}
 		}
-		var err error
 		tokenGenerator, userGenerator, _, err = github.NewClientFromOptions(logrus.Fields{}, github.ClientOptions{
-			Censor: secret.Censor,
-			AppID:  o.GitHubAppID,
-			AppPrivateKey: func() *rsa.PrivateKey {
-				raw := secret.GetSecret(o.GitHubAppPrivateKeyFile)
-				privateKey, err := jwt.ParseRSAPrivateKeyFromPEM(raw)
-				if err != nil {
-					logrus.WithError(err).Error("Failed to parse GitHub App private key.")
-					return nil
-				}
-				return privateKey
-			},
-			Bases: o.GitHubAPIEndpoints,
+			Censor:        secret.Censor,
+			AppID:         o.GitHubAppID,
+			AppPrivateKey: privateKey,
+			Bases:         o.GitHubAPIEndpoints,
 		})
 		if err != nil {
 			logrus.WithError(err).Error("Failed to construct github client")
