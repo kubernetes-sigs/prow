@@ -38,7 +38,8 @@ import (
 	"sigs.k8s.io/prow/pkg/pod-utils/downwardapi"
 )
 
-var pullCommitRe = regexp.MustCompile(`^[-\.\w]+:\w{40}(?:\w{24})?,\d+:(\w{40}(?:\w{24})?)$`)
+// A git branch name can contain "/" and other punctuation, but never ":".
+var pullCommitRe = regexp.MustCompile(`^[^:]+:\w{40}(?:\w{24})?,\d+:(\w{40}(?:\w{24})?)$`)
 
 type prHistoryTemplate struct {
 	Link    string
