@@ -41,9 +41,10 @@ type runnable interface {
 
 // Run clones the refs under the prescribed directory and optionally
 // configures the git username and email in the repository as well.
-func Run(refs prowapi.Refs, dir, gitUserName, gitUserEmail, cookiePath string, env []string, userGenerator github.UserGenerator, tokenGenerator github.TokenGenerator) Record {
+func Run(refs prowapi.Refs, dir, gitUserName, gitUserEmail, cookiePath string, env []string, userGenerator github.UserGenerator, tokenGenerator github.TokenGenerator) (record Record) {
 	startTime := time.Now()
-	record := Record{Refs: refs}
+	record = Record{Refs: refs}
+	defer func() { record.Duration = time.Since(startTime) }()
 
 	var (
 		user  string
@@ -120,8 +121,6 @@ func Run(refs prowapi.Refs, dir, gitUserName, gitUserEmail, cookiePath string, e
 	} else {
 		record.FinalSHA = finalSHA
 	}
-
-	record.Duration = time.Since(startTime)
 
 	return record
 }

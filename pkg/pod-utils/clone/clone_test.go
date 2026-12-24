@@ -1248,3 +1248,74 @@ func TestCloneCommandString(t *testing.T) {
 		})
 	}
 }
+
+func TestRunRecordsDurationOnFailure(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	lg, c, err := localgit.NewV2()
+	if err != nil {
+		t.Fatalf("Making local git repo: %v", err)
+	}
+	defer func() {
+		if err := lg.Clean(); err != nil {
+			t.Errorf("Error cleaning LocalGit: %v", err)
+		}
+		if err := c.Clean(); err != nil {
+			t.Errorf("Error cleaning Client: %v", err)
+		}
+	}()
+	lg.InitialBranch = "main"
+	if err := lg.MakeFakeRepo("org", "repo"); err != nil {
+		t.Fatalf("Making fake repo: %v", err)
+	}
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, nil, 0o644); err != nil {
+		t.Fatalf("Writing file: %v", err)
+	}
+
+	testCases := []struct {
+		name  string
+		dir   string
+		pulls []prowapi.Pull
+
+		failedCommand string
+	}{
+		{
+			name:          "base ref command fails",
+			dir:           notADir,
+			failedCommand: "mkdir -p",
+		},
+		{
+			name:  "pull ref command fails",
+			dir:   t.TempDir(),
+			pulls: []prowapi.Pull{{Number: 1, Ref: "main", SHA: strings.Repeat("0", 40)}},
+
+			failedCommand: "git merge",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			refs := prowapi.Refs{
+				Org:            "org",
+				Repo:           "repo",
+				BaseRef:        "main",
+				Pulls:          testCase.pulls,
+				CloneURI:       "file://" + filepath.Join(lg.Dir, "org", "repo"),
+				SkipSubmodules: true,
+			}
+			record := Run(refs, testCase.dir, "test", "test@test.test", "", nil, nil, nil)
+			if last := record.Commands[len(record.Commands)-1]; !record.Failed || !strings.Contains(last.Command, testCase.failedCommand) {
+				t.Fatalf("expected %q to fail:\n%s", testCase.failedCommand, FormatRecord(record))
+			}
+			var total time.Duration
+			for _, command := range record.Commands {
+				total += command.Duration
+			}
+			if record.Duration < total {
+				t.Errorf("record duration %v is shorter than its commands %v", record.Duration, total)
+			}
+		})
+	}
+}
