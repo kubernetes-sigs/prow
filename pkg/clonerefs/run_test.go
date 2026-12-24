@@ -352,6 +352,30 @@ func TestRun(t *testing.T) {
 	}
 }
 
+func TestCreateRecordsInvalidGitHubAppPrivateKey(t *testing.T) {
+	keyFile := filepath.Join(t.TempDir(), "private-key.pem")
+	if err := os.WriteFile(keyFile, []byte("not a PEM key"), 0600); err != nil {
+		t.Fatalf("Failed to write the private key file: %v", err)
+	}
+
+	cloneFuncOld := cloneFunc
+	cloneFunc = func(refs prowapi.Refs, _, _, _, _ string, _ []string, _ github.UserGenerator, _ github.TokenGenerator) clone.Record {
+		t.Errorf("Unexpected clone of %s/%s", refs.Org, refs.Repo)
+		return clone.Record{Refs: refs}
+	}
+	defer func() { cloneFunc = cloneFuncOld }()
+
+	o := Options{
+		GitHubAppID:             "123456",
+		GitHubAppPrivateKeyFile: keyFile,
+		GitRefs:                 []prowapi.Refs{{Org: "org", Repo: "repo"}},
+	}
+	expected := []clone.Record{{Failed: true}}
+	if records := o.createRecords(); !reflect.DeepEqual(records, expected) {
+		t.Errorf("Expected records %#v, got %#v", expected, records)
+	}
+}
+
 func TestNeedsGlobalCookiePath(t *testing.T) {
 	cases := []struct {
 		name       string
