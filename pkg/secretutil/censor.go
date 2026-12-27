@@ -189,23 +189,23 @@ func jsonSensitiveValues(input string) ([]string, bool) {
 		return nil, false
 	}
 	decoder := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
-	var parsed interface{}
+	var parsed any
 	if err := decoder.Decode(&parsed); err != nil || decoder.More() {
 		return nil, false
 	}
 	var values []string
-	var walk func(v interface{}, sensitive bool)
-	walk = func(v interface{}, sensitive bool) {
+	var walk func(v any, sensitive bool)
+	walk = func(v any, sensitive bool) {
 		switch typed := v.(type) {
 		case string:
 			if sensitive && sensitiveValue(typed) {
 				values = append(values, typed)
 			}
-		case []interface{}:
+		case []any:
 			for _, item := range typed {
 				walk(item, sensitive)
 			}
-		case map[string]interface{}:
+		case map[string]any:
 			for key, item := range typed {
 				walk(item, sensitiveKey(key))
 			}
@@ -222,7 +222,7 @@ func jsonSensitiveValues(input string) ([]string, bool) {
 // line such as a base64 token with = padding is not taken for INI.
 func iniSensitiveValues(input string) []string {
 	var sections, keys int
-	for _, line := range strings.Split(input, "\n") {
+	for line := range strings.SplitSeq(input, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case line == "", strings.HasPrefix(line, "#"), strings.HasPrefix(line, ";"):
