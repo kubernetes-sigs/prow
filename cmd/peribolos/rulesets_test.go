@@ -43,6 +43,7 @@ func mustRawJSON(t *testing.T, v interface{}) json.RawMessage {
 // the GitHub API split where the list endpoint returns ruleset summaries and the
 // get endpoint returns full details (bypass actors, conditions, rules).
 type fakeRulesetClient struct {
+	teams []github.Team
 	// existing is the current server-side state, keyed by ruleset ID.
 	existing map[int]github.Ruleset
 	// users maps login -> numeric id for GetUser.
@@ -67,6 +68,10 @@ type fakeRulesetClient struct {
 	nextID int
 }
 
+func (f *fakeRulesetClient) ListTeams(org string) ([]github.Team, error) {
+	return f.teams, nil
+}
+
 func (f *fakeRulesetClient) ListRepoRulesets(org, repo string) ([]github.Ruleset, error) {
 	if f.listErr != nil {
 		return nil, f.listErr
@@ -74,7 +79,7 @@ func (f *fakeRulesetClient) ListRepoRulesets(org, repo string) ([]github.Ruleset
 	var out []github.Ruleset
 	for _, rs := range f.existing {
 		// The list endpoint returns summaries only; details come from Get.
-		out = append(out, github.Ruleset{ID: rs.ID, Name: rs.Name, Enforcement: rs.Enforcement, Target: rs.Target})
+		out = append(out, github.Ruleset{ID: rs.ID, Name: rs.Name, Enforcement: rs.Enforcement, Target: rs.Target, SourceType: rs.SourceType})
 	}
 	return out, nil
 }
@@ -160,6 +165,61 @@ func (f *fakeRulesetClient) deletedIDs() []int {
 	return ids
 }
 
+// A rulesets-only run should have no dependency on team or org-member APIs.
+type listOnlyRulesetClient struct {
+	github.Client
+	listed []string
+}
+
+func (c *listOnlyRulesetClient) ListRepoRulesets(org, repo string) ([]github.Ruleset, error) {
+	c.listed = append(c.listed, org+"/"+repo)
+	return nil, nil
+}
+
+func TestRulesetsOptIn(t *testing.T) {
+	client := &listOnlyRulesetClient{}
+	config := org.Config{Repos: map[string]org.Repo{"managed": {Rulesets: []org.RepoRuleset{}}, "other": {}}}
+	if err := configureOrg(options{}, client, "org", config, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.listed) != 0 {
+		t.Fatal("listed rulesets without --fix-rulesets")
+	}
+	if err := configureOrg(options{fixRulesets: true}, client, "org", config, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(client.listed, []string{"org/managed"}) {
+		t.Errorf("listed %v", client.listed)
+	}
+}
+
+func TestRulesetMigration(t *testing.T) {
+	old := github.Ruleset{ID: 1, Name: "peribolos/old", Target: "branch", Enforcement: "active"}
+	fc := &fakeRulesetClient{existing: map[int]github.Ruleset{old.ID: old}, nextID: 1}
+	reconciler := newRulesetReconciler(fc, "org")
+	want := []org.RepoRuleset{{Name: "peribolos/new", Enforcement: "active"}}
+	run := func() []change {
+		t.Helper()
+		report := newChangeReport(false)
+		if err := reconciler.configureRepoRulesets("repo", want, true, report); err != nil {
+			t.Fatal(err)
+		}
+		return report.changes
+	}
+	if changes := run(); len(changes) != 1 || changes[0].Action != actionAdd || len(fc.deleted) != 0 {
+		t.Fatalf("expected creation only, got %v", changes)
+	}
+	// GitHub returns the new policy by name and ID on the next run.
+	fc.existing[2] = github.Ruleset{ID: 2, Name: want[0].Name, Target: "branch", Enforcement: "active"}
+	if changes := run(); len(changes) != 1 || changes[0].Action != actionRemove || !reflect.DeepEqual(fc.deleted, []int{1}) {
+		t.Fatalf("expected cleanup of the superseded policy only, got %v", changes)
+	}
+	delete(fc.existing, 1)
+	if changes := run(); len(changes) != 0 {
+		t.Fatalf("expected an empty plan, got %v", changes)
+	}
+}
+
 func TestConfigureRepoRulesets(t *testing.T) {
 	// A status-check rule whose live (Get) form carries an extra field GitHub adds
 	// that peribolos never sends. Idempotent comparison must ignore it.
@@ -223,10 +283,12 @@ func TestConfigureRepoRulesets(t *testing.T) {
 			wantDeleted: []int{2},
 		},
 		{
-			name: "empty config deletes all managed rulesets",
-			want: nil,
+			name: "explicit empty config deletes repository-owned prefixed rulesets",
+			want: []org.RepoRuleset{},
 			existing: []github.Ruleset{
 				{ID: 3, Name: "peribolos/policy", Enforcement: "active", Target: "branch"},
+				{ID: 4, Name: "peribolos/parent", SourceType: "Organization"},
+				{ID: 5, Name: "manual"},
 			},
 			wantDeleted: []int{3},
 		},
@@ -317,7 +379,7 @@ func TestConfigureRepoRulesets(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "get error is aggregated",
+			name: "get error is returned",
 			want: []org.RepoRuleset{{Name: "peribolos/policy", Enforcement: "active"}},
 			existing: []github.Ruleset{
 				{ID: 1, Name: "peribolos/policy", Enforcement: "active", Target: "branch"},
@@ -326,14 +388,14 @@ func TestConfigureRepoRulesets(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:      "create error is aggregated",
+			name:      "create error is returned",
 			want:      []org.RepoRuleset{{Name: "peribolos/a", Enforcement: "active"}, {Name: "peribolos/b", Enforcement: "active"}},
 			createErr: errors.New("boom"),
 			wantErr:   true,
 		},
 		{
-			name: "delete error is aggregated",
-			want: nil,
+			name: "delete error is returned",
+			want: []org.RepoRuleset{},
 			existing: []github.Ruleset{
 				{ID: 1, Name: "peribolos/policy", Enforcement: "active", Target: "branch"},
 			},
@@ -359,7 +421,8 @@ func TestConfigureRepoRulesets(t *testing.T) {
 				fc.existing[rs.ID] = rs
 			}
 
-			err := configureRepoRulesets(fc, "org", "repo", tc.want, tc.allTeams)
+			fc.teams = tc.allTeams
+			err := newRulesetReconciler(fc, "org").configureRepoRulesets("repo", tc.want, true, nil)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("configureRepoRulesets() error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -414,6 +477,7 @@ func TestToRulesetRequest(t *testing.T) {
 		teamsBySlug  map[string]github.Team
 		usersByLogin map[string]int
 		appsBySlug   map[string]int
+		wantErr      bool
 		verify       func(t *testing.T, req github.RulesetRequest)
 	}{
 		{
@@ -459,15 +523,11 @@ func TestToRulesetRequest(t *testing.T) {
 			},
 		},
 		{
-			name: "skips unresolved team slug",
+			name: "rejects unresolved team slug",
 			rs: org.RepoRuleset{Name: "peribolos/x", Enforcement: "active", BypassActors: []org.RepoRulesetBypassActor{
 				{ActorType: "Team", TeamSlug: "ghosts", BypassMode: "always"},
 			}},
-			verify: func(t *testing.T, req github.RulesetRequest) {
-				if len(req.BypassActors) != 0 {
-					t.Errorf("unresolved team should be skipped, got %+v", req.BypassActors)
-				}
-			},
+			wantErr: true,
 		},
 		{
 			name: "resolves user login to id",
@@ -482,15 +542,11 @@ func TestToRulesetRequest(t *testing.T) {
 			},
 		},
 		{
-			name: "skips unresolved user login",
+			name: "rejects unresolved user login",
 			rs: org.RepoRuleset{Name: "peribolos/x", Enforcement: "active", BypassActors: []org.RepoRulesetBypassActor{
 				{ActorType: "User", UserLogin: "nobody", BypassMode: "always"},
 			}},
-			verify: func(t *testing.T, req github.RulesetRequest) {
-				if len(req.BypassActors) != 0 {
-					t.Errorf("unresolved user should be skipped, got %+v", req.BypassActors)
-				}
-			},
+			wantErr: true,
 		},
 		{
 			name: "resolves app slug to id",
@@ -519,7 +575,14 @@ func TestToRulesetRequest(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := toRulesetRequest(tc.rs, tc.teamsBySlug, tc.usersByLogin, tc.appsBySlug)
+			resolver := rulesetReconciler{client: &fakeRulesetClient{}, teams: tc.teamsBySlug, users: tc.usersByLogin, apps: tc.appsBySlug}
+			req, err := resolver.toRulesetRequest(tc.rs)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
 			if req.Name != tc.rs.Name {
 				t.Errorf("name = %q, want %q", req.Name, tc.rs.Name)
 			}
@@ -700,6 +763,18 @@ func TestRuleParamsMatch(t *testing.T) {
 			match: false,
 		},
 		{
+			name:  "check order does not change policy",
+			have:  json.RawMessage(`{"required_status_checks":[{"context":"a","integration_id":10},{"context":"b"}]}`),
+			want:  json.RawMessage(`{"required_status_checks":[{"context":"b"},{"context":"a","integration_id":10}]}`),
+			match: true,
+		},
+		{
+			name:  "same context with different app still changes policy",
+			have:  json.RawMessage(`{"required_status_checks":[{"context":"a","integration_id":10}]}`),
+			want:  json.RawMessage(`{"required_status_checks":[{"context":"a","integration_id":11}]}`),
+			match: false,
+		},
+		{
 			name:  "nested slice matches",
 			have:  mustRawJSON(t, map[string]interface{}{"contexts": []string{"a", "b"}}),
 			want:  mustRawJSON(t, map[string]interface{}{"contexts": []string{"a", "b"}}),
@@ -752,118 +827,125 @@ func pullRequestRuleWithActors(t *testing.T, actors []map[string]interface{}) gi
 	}
 }
 
-func TestResolveRuleActorSlugs(t *testing.T) {
-	teamsBySlug := map[string]github.Team{"admins": {Slug: "admins", ID: 5}}
-	usersByLogin := map[string]int{"octocat": 7}
-
-	t.Run("resolves team slug in dismissal restriction", func(t *testing.T) {
-		rules := []github.RulesetRule{pullRequestRuleWithActors(t, []map[string]interface{}{
-			{"team_slug": "admins", "type": "Team"},
-		})}
-		got := allowedActors(t, resolveRuleActorSlugs(rules, teamsBySlug, usersByLogin)[0])
-		if len(got) != 1 || got[0]["type"] != "Team" || got[0]["id"].(float64) != 5 {
-			t.Errorf("team slug not resolved: %+v", got)
-		}
-		if _, ok := got[0]["team_slug"]; ok {
-			t.Errorf("team_slug should be stripped after resolution: %+v", got[0])
-		}
-	})
-
-	t.Run("resolves user login in dismissal restriction", func(t *testing.T) {
-		rules := []github.RulesetRule{pullRequestRuleWithActors(t, []map[string]interface{}{
-			{"user_login": "octocat", "type": "User"},
-		})}
-		got := allowedActors(t, resolveRuleActorSlugs(rules, teamsBySlug, usersByLogin)[0])
-		if len(got) != 1 || got[0]["type"] != "User" || got[0]["id"].(float64) != 7 {
-			t.Errorf("user login not resolved: %+v", got)
-		}
-	})
-
-	t.Run("drops unresolved team slug", func(t *testing.T) {
-		rules := []github.RulesetRule{pullRequestRuleWithActors(t, []map[string]interface{}{
-			{"team_slug": "ghosts", "type": "Team"},
-		})}
-		got := allowedActors(t, resolveRuleActorSlugs(rules, teamsBySlug, usersByLogin)[0])
-		if len(got) != 0 {
-			t.Errorf("unresolved team should be dropped, got %+v", got)
-		}
-	})
-
-	t.Run("keeps actor with numeric id and strips slug keys", func(t *testing.T) {
-		rules := []github.RulesetRule{pullRequestRuleWithActors(t, []map[string]interface{}{
-			{"id": float64(42), "type": "Team"},
-		})}
-		got := allowedActors(t, resolveRuleActorSlugs(rules, teamsBySlug, usersByLogin)[0])
-		if len(got) != 1 || got[0]["id"].(float64) != 42 {
-			t.Errorf("numeric-id actor should be preserved: %+v", got)
-		}
-	})
-
-	t.Run("leaves non pull_request rules unchanged", func(t *testing.T) {
-		rules := []github.RulesetRule{{Type: "required_signatures"}}
-		got := resolveRuleActorSlugs(rules, teamsBySlug, usersByLogin)
-		if !reflect.DeepEqual(got, rules) {
-			t.Errorf("non pull_request rule changed: %+v", got)
-		}
-	})
-
-	t.Run("leaves pull_request without dismissal restriction unchanged", func(t *testing.T) {
-		rules := []github.RulesetRule{{
-			Type:       "pull_request",
-			Parameters: mustRawJSON(t, map[string]interface{}{"required_approving_review_count": 2}),
-		}}
-		got := resolveRuleActorSlugs(rules, teamsBySlug, usersByLogin)
-		if string(got[0].Parameters) != string(rules[0].Parameters) {
-			t.Errorf("params should be unchanged: %s", got[0].Parameters)
-		}
-	})
+func TestResolveRulesetActors(t *testing.T) {
+	fc := &fakeRulesetClient{
+		users: map[string]int{"octocat": 7},
+		apps:  []github.AppInstallation{{ID: 10, AppID: 123, AppSlug: "my-app"}},
+	}
+	want := []org.RepoRuleset{{
+		Name: "peribolos/reviews", Enforcement: "active",
+		BypassActors: []org.RepoRulesetBypassActor{{ActorType: "Integration", AppSlug: "my-app", BypassMode: "always"}},
+		Rules: []github.RulesetRule{pullRequestRuleWithActors(t, []map[string]interface{}{
+			{"type": "Team", "team_slug": "admins"}, {"type": "User", "user_login": "octocat"}, {"type": "Team", "id": 42},
+		})},
+	}}
+	report := newChangeReport(true)
+	fc.teams = []github.Team{{ID: 5, Slug: "admins"}}
+	if err := newRulesetReconciler(fc, "org").configureRepoRulesets("repo", want, false, report); err != nil {
+		t.Fatal(err)
+	}
+	req := fc.created[0]
+	if got := ptrIntVal(req.BypassActors[0].ActorID); got != 123 {
+		t.Errorf("expected app ID 123, got %d", got)
+	}
+	got := allowedActors(t, req.Rules[0])
+	expected := []map[string]interface{}{{"type": "Team", "id": float64(5)}, {"type": "User", "id": float64(7)}, {"type": "Team", "id": float64(42)}}
+	if !reflect.DeepEqual(got, expected) {
+		t.Errorf("resolved actors = %v, want %v", got, expected)
+	}
+	if len(report.changes) != 1 || report.changes[0].Target != "peribolos/reviews" || report.changes[0].Action != actionAdd {
+		t.Errorf("unexpected changes: %+v", report.changes)
+	}
 }
 
-func TestResolveActorLookups(t *testing.T) {
-	t.Run("resolves user logins and app slugs", func(t *testing.T) {
-		fc := &fakeRulesetClient{
-			users: map[string]int{"u1": 1, "u2": 2},
-			apps:  []github.AppInstallation{{ID: 10, AppSlug: "app1"}},
-		}
-		rulesets := []org.RepoRuleset{{BypassActors: []org.RepoRulesetBypassActor{
-			{ActorType: "User", UserLogin: "u1"},
-			{ActorType: "User", UserLogin: "u2"},
-			{ActorType: "Integration", AppSlug: "app1"},
-		}}}
-		users, apps := resolveActorLookups(fc, "org", rulesets)
-		if !reflect.DeepEqual(users, map[string]int{"u1": 1, "u2": 2}) {
-			t.Errorf("users = %v", users)
-		}
-		if !reflect.DeepEqual(apps, map[string]int{"app1": 10}) {
-			t.Errorf("apps = %v", apps)
-		}
-	})
-
-	t.Run("skips users that fail to resolve", func(t *testing.T) {
-		fc := &fakeRulesetClient{getUserErr: errors.New("not found")}
-		rulesets := []org.RepoRuleset{{BypassActors: []org.RepoRulesetBypassActor{
-			{ActorType: "User", UserLogin: "u1"},
-		}}}
-		users, _ := resolveActorLookups(fc, "org", rulesets)
-		if len(users) != 0 {
-			t.Errorf("expected no resolved users, got %v", users)
-		}
-	})
-
-	t.Run("no lookups when no user or app actors", func(t *testing.T) {
-		fc := &fakeRulesetClient{
-			getUserErr:  errors.New("should not be called"),
-			listAppsErr: errors.New("should not be called"),
-		}
-		rulesets := []org.RepoRuleset{{BypassActors: []org.RepoRulesetBypassActor{
-			{ActorType: "Team", TeamSlug: "admins"},
-			{ActorType: "OrganizationAdmin", ActorID: intPtr(1)},
-		}}}
-		users, apps := resolveActorLookups(fc, "org", rulesets)
-		if len(users) != 0 || len(apps) != 0 {
-			t.Errorf("expected empty lookups, got users=%v apps=%v", users, apps)
-		}
-	})
+func TestRulesetMutationGuards(t *testing.T) {
+	existing := github.Ruleset{ID: 1, Name: "peribolos/manual", Target: "branch", Enforcement: "active"}
+	replacement := org.RepoRuleset{Name: "peribolos/new", Enforcement: "active"}
+	dismissal := org.RepoRuleset{
+		Name: "peribolos/reviews",
+		Rules: []github.RulesetRule{pullRequestRuleWithActors(t, []map[string]interface{}{
+			{"type": "User", "user_login": "unknown"},
+		})},
+	}
+	app := org.RepoRuleset{
+		Name:         "peribolos/app",
+		BypassActors: []org.RepoRulesetBypassActor{{ActorType: "Integration", AppSlug: "unknown"}},
+	}
+	for _, tc := range []struct {
+		name          string
+		want          []org.RepoRuleset
+		setup         func(*fakeRulesetClient)
+		allowDeletion bool
+		wantErr       bool
+		wantCreated   int
+	}{
+		{
+			name:          "omission never opts in",
+			allowDeletion: true,
+			setup:         func(f *fakeRulesetClient) { f.listErr = errors.New("must not list") },
+		},
+		{name: "deletion disabled by default", want: []org.RepoRuleset{}},
+		{name: "rename requires later run", want: []org.RepoRuleset{replacement}, allowDeletion: true, wantCreated: 1},
+		{
+			name:          "failed replacement",
+			want:          []org.RepoRuleset{replacement},
+			allowDeletion: true, wantErr: true,
+			setup: func(f *fakeRulesetClient) { f.createErr = errors.New("rejected") },
+		},
+		{
+			name: "failed split retains original combined policy",
+			want: []org.RepoRuleset{
+				{Name: existing.Name, Enforcement: "evaluate"},
+				{Name: "peribolos/updates/manual", Enforcement: "active"},
+			},
+			allowDeletion: true, wantErr: true,
+			setup: func(f *fakeRulesetClient) { f.createErr = errors.New("rejected") },
+		},
+		{name: "unprefixed", want: []org.RepoRuleset{{Name: "manual"}}, allowDeletion: true, wantErr: true},
+		{name: "empty suffix", want: []org.RepoRuleset{{Name: "peribolos/ "}}, allowDeletion: true, wantErr: true},
+		{name: "duplicate input", want: []org.RepoRuleset{replacement, replacement}, allowDeletion: true, wantErr: true},
+		{
+			name:          "duplicate live",
+			want:          []org.RepoRuleset{replacement},
+			allowDeletion: true, wantErr: true,
+			setup: func(f *fakeRulesetClient) { f.existing[2] = github.Ruleset{ID: 2, Name: existing.Name} },
+		},
+		{
+			name:          "failed read before writes",
+			want:          []org.RepoRuleset{replacement, {Name: "peribolos/zzz"}},
+			allowDeletion: true, wantErr: true,
+			setup: func(f *fakeRulesetClient) {
+				f.existing[2] = github.Ruleset{ID: 2, Name: "peribolos/zzz"}
+				f.getErr = errors.New("unavailable")
+			},
+		},
+		{
+			name:          "missing dismissal user",
+			want:          []org.RepoRuleset{replacement, dismissal},
+			allowDeletion: true, wantErr: true,
+		},
+		{
+			name:          "app lookup failed",
+			want:          []org.RepoRuleset{app},
+			allowDeletion: true, wantErr: true,
+			setup: func(f *fakeRulesetClient) { f.listAppsErr = errors.New("unavailable") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeRulesetClient{existing: map[int]github.Ruleset{1: existing}}
+			if tc.setup != nil {
+				tc.setup(fc)
+			}
+			report := newChangeReport(false)
+			err := newRulesetReconciler(fc, "org").configureRepoRulesets("repo", tc.want, tc.allowDeletion, report)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if len(fc.created) != tc.wantCreated || len(fc.updated) != 0 || len(fc.deleted) != 0 || len(report.changes) != tc.wantCreated {
+				t.Fatalf("unexpected mutations: %+v, report: %v", fc, report.changes)
+			}
+		})
+	}
 }
 
 func TestEqualRulesetConditions(t *testing.T) {

@@ -17,13 +17,13 @@ limitations under the License.
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -62,6 +62,7 @@ type options struct {
 	fixRepos              bool
 	fixCollaborators      bool
 	fixRulesets           bool
+	allowRulesetDeletion  bool
 	fixOrgRoles           bool
 	ignoreInvitees        bool
 	ignoreSecretTeams     bool
@@ -102,7 +103,8 @@ func (o *options) parseArgs(flags *flag.FlagSet, args []string) error {
 	flags.BoolVar(&o.fixTeamRepos, "fix-team-repos", false, "Add/remove team permissions on repos if set")
 	flags.BoolVar(&o.fixRepos, "fix-repos", false, "Create/update repositories if set")
 	flags.BoolVar(&o.fixCollaborators, "fix-collaborators", false, "Add/remove/update repository collaborators if set")
-	flags.BoolVar(&o.fixRulesets, "fix-rulesets", false, "Create/update/delete repository rulesets if set")
+	flags.BoolVar(&o.fixRulesets, "fix-rulesets", false, "Reconcile explicitly configured repository rulesets")
+	flags.BoolVar(&o.allowRulesetDeletion, "allow-ruleset-deletion", false, "Allow --fix-rulesets to remove stale peribolos/ rulesets after desired rulesets converge")
 	flags.BoolVar(&o.fixOrgRoles, "fix-org-roles", false, "Assign/remove organization roles to teams and users if set")
 	flags.BoolVar(&o.allowRepoArchival, "allow-repo-archival", false, "If set, archiving repos is allowed while updating repos")
 	flags.BoolVar(&o.allowRepoPublish, "allow-repo-publish", false, "If set, changing repository visibility to public is allowed while updating repos")
@@ -1442,12 +1444,9 @@ func configureOrg(opt options, client github.Client, orgName string, orgConfig o
 	if !opt.fixRulesets {
 		logrus.Info("Skipping repository rulesets configuration")
 	} else {
-		allTeams, err := client.ListTeams(orgName)
-		if err != nil {
-			return fmt.Errorf("failed to list %s teams: %w", orgName, err)
-		}
-		for repoName, repo := range orgConfig.Repos {
-			if err := configureRepoRulesets(client, orgName, repoName, repo.Rulesets, allTeams); err != nil {
+		reconciler := newRulesetReconciler(client, orgName)
+		for _, repoName := range slices.Sorted(maps.Keys(orgConfig.Repos)) {
+			if err := reconciler.configureRepoRulesets(repoName, orgConfig.Repos[repoName].Rulesets, opt.allowRulesetDeletion, report); err != nil {
 				return fmt.Errorf("failed to configure %s/%s rulesets: %w", orgName, repoName, err)
 			}
 		}
@@ -2060,362 +2059,6 @@ func configureTeam(client editTeamClient, orgName, teamName string, team org.Tea
 		return updated, nil
 	}
 	return nil, nil
-}
-
-const rulesetPrefix = "peribolos/"
-
-type rulesetClient interface {
-	ListRepoRulesets(org, repo string) ([]github.Ruleset, error)
-	GetRepoRuleset(org, repo string, rulesetID int) (*github.Ruleset, error)
-	CreateRepoRuleset(org, repo string, ruleset github.RulesetRequest) (*github.Ruleset, error)
-	UpdateRepoRuleset(org, repo string, rulesetID int, ruleset github.RulesetRequest) (*github.Ruleset, error)
-	DeleteRepoRuleset(org, repo string, rulesetID int) error
-	ListAppInstallationsForOrg(org string) ([]github.AppInstallation, error)
-	GetUser(login string) (*github.User, error)
-}
-
-func configureRepoRulesets(client rulesetClient, orgName, repoName string, want []org.RepoRuleset, allTeams []github.Team) error {
-	teamsBySlug := map[string]github.Team{}
-	for _, t := range allTeams {
-		teamsBySlug[t.Slug] = t
-	}
-
-	usersByLogin, appsBySlug := resolveActorLookups(client, orgName, want)
-
-	current, err := client.ListRepoRulesets(orgName, repoName)
-	if err != nil {
-		return fmt.Errorf("listing rulesets: %w", err)
-	}
-
-	managed := map[string]github.Ruleset{}
-	for _, rs := range current {
-		if strings.HasPrefix(rs.Name, rulesetPrefix) {
-			managed[rs.Name] = rs
-		}
-	}
-
-	wantMap := map[string]org.RepoRuleset{}
-	for _, rs := range want {
-		wantMap[rs.Name] = rs
-	}
-
-	var errs []error
-
-	for name, w := range wantMap {
-		req := toRulesetRequest(w, teamsBySlug, usersByLogin, appsBySlug)
-		if existing, ok := managed[name]; ok {
-			full, err := client.GetRepoRuleset(orgName, repoName, existing.ID)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("get ruleset %s: %w", name, err))
-				continue
-			}
-			if !rulesetNeedsUpdate(*full, req) {
-				logrus.WithField("ruleset", name).Info("Ruleset already up-to-date, skipping")
-				continue
-			}
-			logrus.WithField("ruleset", name).Info("Updating ruleset")
-			if _, err := client.UpdateRepoRuleset(orgName, repoName, existing.ID, req); err != nil {
-				errs = append(errs, fmt.Errorf("update ruleset %s: %w", name, err))
-			}
-		} else {
-			logrus.WithField("ruleset", name).Info("Creating ruleset")
-			if _, err := client.CreateRepoRuleset(orgName, repoName, req); err != nil {
-				errs = append(errs, fmt.Errorf("create ruleset %s: %w", name, err))
-			}
-		}
-	}
-
-	for name, existing := range managed {
-		if _, ok := wantMap[name]; !ok {
-			logrus.WithField("ruleset", name).Info("Deleting ruleset")
-			if err := client.DeleteRepoRuleset(orgName, repoName, existing.ID); err != nil {
-				errs = append(errs, fmt.Errorf("delete ruleset %s: %w", name, err))
-			}
-		}
-	}
-
-	return utilerrors.NewAggregate(errs)
-}
-
-func toRulesetRequest(rs org.RepoRuleset, teamsBySlug map[string]github.Team, usersByLogin map[string]int, appsBySlug map[string]int) github.RulesetRequest {
-	// Non-nil so it marshals as [] (not null) when there are no bypass actors,
-	// which is required to clear an existing bypass list on update.
-	bypassActors := []github.RulesetBypassActor{}
-	for _, ba := range rs.BypassActors {
-		actor := github.RulesetBypassActor{
-			ActorID:    ba.ActorID,
-			ActorType:  ba.ActorType,
-			BypassMode: ba.BypassMode,
-		}
-		if ba.TeamSlug != "" && ba.ActorType == "Team" {
-			if team, ok := teamsBySlug[ba.TeamSlug]; ok {
-				id := team.ID
-				actor.ActorID = &id
-			} else {
-				logrus.WithField("team_slug", ba.TeamSlug).Warn("Team slug not found, skipping bypass actor")
-				continue
-			}
-		}
-		if ba.UserLogin != "" && ba.ActorType == "User" {
-			if userID, ok := usersByLogin[ba.UserLogin]; ok {
-				actor.ActorID = &userID
-			} else {
-				logrus.WithField("user_login", ba.UserLogin).Warn("User login not resolved, skipping bypass actor")
-				continue
-			}
-		}
-		if ba.AppSlug != "" && ba.ActorType == "Integration" {
-			if appID, ok := appsBySlug[ba.AppSlug]; ok {
-				actor.ActorID = &appID
-			} else {
-				logrus.WithField("app_slug", ba.AppSlug).Warn("App slug not resolved, skipping bypass actor")
-				continue
-			}
-		}
-		bypassActors = append(bypassActors, actor)
-	}
-
-	target := rs.Target
-	if target == "" {
-		target = "branch"
-	}
-
-	rules := resolveRuleActorSlugs(rs.Rules, teamsBySlug, usersByLogin)
-
-	return github.RulesetRequest{
-		Name:         rs.Name,
-		Target:       target,
-		Enforcement:  rs.Enforcement,
-		BypassActors: bypassActors,
-		Conditions:   rs.Conditions,
-		Rules:        rules,
-	}
-}
-
-func resolveRuleActorSlugs(rules []github.RulesetRule, teamsBySlug map[string]github.Team, usersByLogin map[string]int) []github.RulesetRule {
-	resolved := make([]github.RulesetRule, len(rules))
-	for i, rule := range rules {
-		resolved[i] = rule
-		if rule.Type != "pull_request" || len(rule.Parameters) == 0 {
-			continue
-		}
-
-		var params map[string]interface{}
-		if err := json.Unmarshal(rule.Parameters, &params); err != nil {
-			continue
-		}
-
-		dr, ok := params["dismissal_restriction"]
-		if !ok {
-			continue
-		}
-		drMap, ok := dr.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		actors, ok := drMap["allowed_actors"]
-		if !ok {
-			continue
-		}
-		actorList, ok := actors.([]interface{})
-		if !ok {
-			continue
-		}
-
-		resolvedActors := make([]map[string]interface{}, 0, len(actorList))
-		for _, a := range actorList {
-			actor, ok := a.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			actorType, _ := actor["type"].(string)
-
-			if slug, _ := actor["team_slug"].(string); slug != "" && actorType == "Team" {
-				if team, found := teamsBySlug[slug]; found {
-					resolvedActors = append(resolvedActors, map[string]interface{}{
-						"id":   team.ID,
-						"type": "Team",
-					})
-				} else {
-					logrus.WithField("team_slug", slug).Warn("Team slug not found in dismissal restriction, skipping")
-				}
-			} else if login, _ := actor["user_login"].(string); login != "" && actorType == "User" {
-				if userID, found := usersByLogin[login]; found {
-					resolvedActors = append(resolvedActors, map[string]interface{}{
-						"id":   userID,
-						"type": "User",
-					})
-				} else {
-					logrus.WithField("user_login", login).Warn("User login not resolved in dismissal restriction, skipping")
-				}
-			} else {
-				delete(actor, "team_slug")
-				delete(actor, "user_login")
-				resolvedActors = append(resolvedActors, actor)
-			}
-		}
-
-		drMap["allowed_actors"] = resolvedActors
-		params["dismissal_restriction"] = drMap
-		data, err := json.Marshal(params)
-		if err != nil {
-			continue
-		}
-		resolved[i].Parameters = data
-	}
-	return resolved
-}
-
-func resolveActorLookups(client rulesetClient, orgName string, rulesets []org.RepoRuleset) (usersByLogin map[string]int, appsBySlug map[string]int) {
-	usersByLogin = map[string]int{}
-	appsBySlug = map[string]int{}
-
-	neededUsers := sets.New[string]()
-	needsApps := false
-	for _, rs := range rulesets {
-		for _, ba := range rs.BypassActors {
-			if ba.UserLogin != "" {
-				neededUsers.Insert(ba.UserLogin)
-			}
-			if ba.AppSlug != "" {
-				needsApps = true
-			}
-		}
-	}
-
-	if needsApps {
-		installations, err := client.ListAppInstallationsForOrg(orgName)
-		if err != nil {
-			logrus.WithError(err).Warn("Failed to list app installations, app slug resolution will fail")
-		} else {
-			for _, inst := range installations {
-				if inst.AppSlug != "" {
-					appsBySlug[inst.AppSlug] = int(inst.ID)
-				}
-			}
-		}
-	}
-
-	for _, login := range sets.List(neededUsers) {
-		user, err := client.GetUser(login)
-		if err != nil {
-			logrus.WithError(err).WithField("user_login", login).Warn("Failed to resolve user login to ID, bypass actor will be skipped")
-			continue
-		}
-		usersByLogin[login] = user.ID
-	}
-
-	return usersByLogin, appsBySlug
-}
-
-func rulesetNeedsUpdate(have github.Ruleset, want github.RulesetRequest) bool {
-	if have.Name != want.Name || have.Enforcement != want.Enforcement {
-		return true
-	}
-	if have.Target != want.Target {
-		return true
-	}
-
-	if len(have.BypassActors) != len(want.BypassActors) {
-		return true
-	}
-	haveActors := map[string]bool{}
-	for _, a := range have.BypassActors {
-		key := fmt.Sprintf("%s:%d:%s", a.ActorType, ptrIntVal(a.ActorID), a.BypassMode)
-		haveActors[key] = true
-	}
-	for _, a := range want.BypassActors {
-		key := fmt.Sprintf("%s:%d:%s", a.ActorType, ptrIntVal(a.ActorID), a.BypassMode)
-		if !haveActors[key] {
-			return true
-		}
-	}
-
-	if !equalRulesetConditions(have.Conditions, want.Conditions) {
-		return true
-	}
-
-	if len(have.Rules) != len(want.Rules) {
-		return true
-	}
-	haveRules := map[string]json.RawMessage{}
-	for _, r := range have.Rules {
-		haveRules[r.Type] = r.Parameters
-	}
-	for _, r := range want.Rules {
-		haveParams, ok := haveRules[r.Type]
-		if !ok {
-			return true
-		}
-		if !ruleParamsMatch(haveParams, r.Parameters) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func ruleParamsMatch(have, want json.RawMessage) bool {
-	if len(want) == 0 && len(have) == 0 {
-		return true
-	}
-	if len(want) == 0 || len(have) == 0 {
-		return len(want) == 0 && len(have) == 0
-	}
-
-	var haveMap, wantMap map[string]interface{}
-	if err := json.Unmarshal(have, &haveMap); err != nil {
-		return string(have) == string(want)
-	}
-	if err := json.Unmarshal(want, &wantMap); err != nil {
-		return string(have) == string(want)
-	}
-
-	for key, wantVal := range wantMap {
-		haveVal, ok := haveMap[key]
-		if !ok {
-			return false
-		}
-		wantJSON, _ := json.Marshal(wantVal)
-		haveJSON, _ := json.Marshal(haveVal)
-		if string(wantJSON) != string(haveJSON) {
-			return false
-		}
-	}
-	return true
-}
-
-func ptrIntVal(p *int) int {
-	if p == nil {
-		return 0
-	}
-	return *p
-}
-
-func equalRulesetConditions(have *github.RulesetConditions, want *github.RulesetConditions) bool {
-	if have == nil && want == nil {
-		return true
-	}
-	if have == nil || want == nil {
-		return false
-	}
-	if have.RefName == nil && want.RefName == nil {
-		return true
-	}
-	if have.RefName == nil || want.RefName == nil {
-		return false
-	}
-	return equalSortedStrings(have.RefName.Include, want.RefName.Include) &&
-		equalSortedStrings(have.RefName.Exclude, want.RefName.Exclude)
-}
-
-func equalSortedStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	sa := sets.New[string](a...)
-	sb := sets.New[string](b...)
-	return sa.Equal(sb)
 }
 
 type teamRepoClient interface {

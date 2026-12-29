@@ -117,6 +117,56 @@ The `roles` key assigns [custom organization roles] to teams and users. Role man
 * Teams excluded via `--ignore-secret-teams`/`--ignore-enterprise-teams` are left alone: an ignored team that holds a role keeps it.
 * Roles are included in `--dump`. A dumped `roles` stanza is informational until you apply it with `--fix-org-roles`, at which point those roles become managed (and, per the rules above, a direct assignment that is not in the applied config would be removed).
 
+### Repository rulesets
+
+Peribolos reconciles repository rulesets when you enable `--fix-rulesets`. This works independently of `--fix-repos` and `--fix-teams`. Put `rulesets` in the Peribolos repository entry. Prow's `branch-protection` configuration continues to be managed separately by `branchprotector`.
+
+```yaml
+orgs:
+  example:
+    repos:
+      widget:
+        rulesets:
+          - name: peribolos/main-checks
+            target: branch
+            enforcement: active
+            conditions:
+              ref_name:
+                include: ["refs/heads/main"]
+                exclude: []
+            rules:
+              - type: required_status_checks
+                parameters:
+                  strict_required_status_checks_policy: false
+                  required_status_checks:
+                    - context: ci/prow/unit
+```
+
+The configuration follows the [GitHub repository ruleset request](https://docs.github.com/en/rest/repos/rules#create-a-repository-ruleset). Supply explicit contexts, including checks from external CI. A generator can derive these from jobs and emit a separate checks policy per branch. Peribolos does not load the Prow job graph.
+
+You can supply numeric bypass actor IDs or use `team_slug` for a team, `user_login` for a user and `app_slug` for a GitHub App. For example, `{actor_type: Team, team_slug: maintainers, bypass_mode: pull_request}` permits that team to bypass the ruleset when merging a PR. A bypass covers the entire ruleset. Separate update permissions from review or check requirements if the actors differ. Pull request dismissal restrictions also accept team slugs and user logins. Failed lookups stop reconciliation for the repository.
+
+#### Ownership and cleanup
+
+* Omit `rulesets` to leave a repository alone. When the field is present, Peribolos manages repository-owned rulesets named `peribolos/<name>`, including ones created in the UI. Unprefixed and inherited rulesets stay outside its scope. Duplicate managed names are an error.
+* Preview with `--fix-rulesets --report-path=plan.json`. Check the live policy and the desired configuration, including bypass actors. Omitting bypass actors on a managed policy clears its bypass list. Use `--confirm` to apply the reviewed changes.
+* Stale rulesets are retained by default. Review a separate dry run with `--allow-ruleset-deletion` before confirming cleanup. Only enable it with a complete inventory of desired policies. An explicit `rulesets: []` then removes all owned rulesets for that repository.
+* New protections are created before updates. Cleanup waits until a run finds no pending creates or updates for that repository. A failed operation can leave earlier writes in place. Inspect the report and run again.
+
+#### Adopting existing protections
+
+Inventory existing policies, exclusions, bypasses and the effective rules for each branch. Preserve a rollback copy. You can [convert classic protection in GitHub](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/converting-branch-protections-to-rulesets) while retaining the original. To prepare an existing repository ruleset for review, fetch the full object using an identity that can read all bypass actors. This read-only example extracts the fields for one entry.
+
+```bash
+gh api repos/OWNER/REPO/rulesets/RULESET_ID |
+  jq -e 'select(.source_type == "Repository" and (.bypass_actors | type == "array")) |
+         {name, target, enforcement, conditions, rules, bypass_actors}'
+```
+
+Review the entry and coordinate a matching `peribolos/` name in GitHub and the config before enabling reconciliation. A different name creates another policy. Verify an empty plan and check [effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch). The reconciler does not convert or delete classic protections.
+
+For a repository using Tide, test `tide.github_merge_blocks_policy` with `example/widget: block` in the Prow configuration. The default `permit` lets GitHub's `BLOCKED` result pass this Tide check. Audit requirements that Tide imports from branch protection, including manual jobs. Check that the merge app lacks unintended repository administration and bypass privileges. Verify blocked and successful merges with that app. Once the new policy is proven, stop classic reconciliation for the migrated scope and separately remove the superseded classic protections. Recheck after a scheduled run.
+
 ### Pull request creation caps
 
 `pull_request_creation_cap` limits how many open pull requests a user without write access may have at once. The org-level cap is applied by `--fix-org` and the repo-level cap by `--fix-repos`. In GitHub, a repo's cap overrides the org's.
@@ -242,11 +292,11 @@ Example:
 
 Each entry in `changes` has:
 
-* `kind` - the type of object changed: `org_meta`, `org_member`, `team`, `team_member`, `team_repo`, `repo`, `collaborator`, `org_role_team` or `org_role_user`.
+* `kind` - the type of object changed: `org_meta`, `org_member`, `team`, `team_member`, `team_repo`, `repo`, `ruleset`, `collaborator`, `org_role_team` or `org_role_user`.
 * `action` - `add`, `update` or `remove`.
 * `org` - the organization the change belongs to.
-* `scope` - the containing object, for nested kinds. It is empty for org-level kinds (`org_meta`, `org_member`, `team`, `repo`), the team name for `team_member` and `team_repo`, the repo name for `collaborator`, and the role name for `org_role_team` and `org_role_user`.
-* `target` - the object acted on. Its form depends on `kind`: the org name for `org_meta`; the login (normalized to lower case, so entries for one user join across kinds) for `org_member`, `team_member`, `collaborator` and `org_role_user`; the config team name for `team` add/update and the GitHub display name for `team` remove; the repo name for `team_repo` and `repo`; and the GitHub team slug for `org_role_team`.
+* `scope` - the containing object, for nested kinds. It is empty for org-level kinds (`org_meta`, `org_member`, `team`, `repo`), the team name for `team_member` and `team_repo`, the repo name for `collaborator` and `ruleset`, and the role name for `org_role_team` and `org_role_user`.
+* `target` - the object acted on. Its form depends on `kind`: the org name for `org_meta`; the login (normalized to lower case, so entries for one user join across kinds) for `org_member`, `team_member`, `collaborator` and `org_role_user`; the config team name for `team` add/update and the GitHub display name for `team` remove; the repo name for `team_repo` and `repo`; the full ruleset name for `ruleset`; and the GitHub team slug for `org_role_team`.
 * `before` / `after` - for membership, collaborator and `team_repo` changes, the prior and new role or permission level (strings). Absent for the other kinds.
 * `changed_fields` - for `org_meta`, `team` and `repo` updates, the list of field names that changed. Absent for the other kinds.
 

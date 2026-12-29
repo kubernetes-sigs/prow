@@ -5442,7 +5442,15 @@ func TestListRepoRulesets(t *testing.T) {
 		{ID: 1, Name: "peribolos/policy", Enforcement: "active"},
 		{ID: 2, Name: "peribolos/checks", Enforcement: "evaluate"},
 	}
-	ts := simpleTestServer(t, "/repos/org/repo/rulesets", expected, http.StatusOK)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/org/repo/rulesets" ||
+			r.URL.Query().Get("includes_parents") != "false" || r.URL.Query().Get("per_page") != "100" {
+			t.Errorf("unexpected list request: %s %s", r.Method, r.URL)
+		}
+		if err := json.NewEncoder(w).Encode(expected); err != nil {
+			t.Error(err)
+		}
+	}))
 	defer ts.Close()
 	c := getClient(ts.URL)
 	got, err := c.ListRepoRulesets("org", "repo")
@@ -5517,6 +5525,10 @@ func TestUpdateRepoRuleset(t *testing.T) {
 		}
 		if r.URL.Path != "/repos/org/repo/rulesets/9" {
 			t.Errorf("Bad request path: %s", r.URL.Path)
+		}
+		var body RulesetRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.BypassActors == nil || len(body.BypassActors) != 0 {
+			t.Errorf("expected explicit empty bypass_actors on update, got %+v, error %v", body, err)
 		}
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, `{"id":9,"name":"peribolos/policy","enforcement":"evaluate"}`)

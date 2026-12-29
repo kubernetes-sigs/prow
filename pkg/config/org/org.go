@@ -111,7 +111,8 @@ type Repo struct {
 
 	OnCreate *RepoCreateOptions `json:"on_create,omitempty"`
 
-	Rulesets []RepoRuleset `json:"rulesets,omitempty"`
+	// Omit to leave rulesets unmanaged. An explicit empty list requests cleanup.
+	Rulesets []RepoRuleset `json:"rulesets,omitzero"`
 }
 
 // RepoRuleset declares a GitHub Ruleset for a repository, managed by peribolos.
@@ -125,8 +126,8 @@ type RepoRuleset struct {
 	Rules        []github.RulesetRule      `json:"rules,omitempty"`
 }
 
-// RepoRulesetBypassActor extends github.RulesetBypassActor with a team_slug field
-// that peribolos resolves to a numeric actor_id at reconciliation time.
+// RepoRulesetBypassActor extends github.RulesetBypassActor with team and app
+// slugs and user logins that Peribolos resolves to numeric actor IDs.
 type RepoRulesetBypassActor struct {
 	ActorID    *int   `json:"actor_id,omitempty"`
 	ActorType  string `json:"actor_type"`

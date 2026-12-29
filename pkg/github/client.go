@@ -3194,10 +3194,10 @@ func (c *client) ListRepoRulesets(org, repo string) ([]Ruleset, error) {
 	if c.fake {
 		return nil, nil
 	}
-	path := fmt.Sprintf("/repos/%s/%s/rulesets?includes_parents=false", org, repo)
 	var rulesets []Ruleset
-	err := c.readPaginatedResults(
-		path,
+	err := c.readPaginatedResultsWithValues(
+		fmt.Sprintf("/repos/%s/%s/rulesets", org, repo),
+		url.Values{"includes_parents": {"false"}, "per_page": {"100"}},
 		"application/vnd.github+json",
 		org,
 		func() interface{} {
@@ -3213,8 +3213,6 @@ func (c *client) ListRepoRulesets(org, repo string) ([]Ruleset, error) {
 	return rulesets, nil
 }
 
-// GetRepoRuleset gets a single repository ruleset by ID.
-//
 // GetUser fetches a user by login, primarily to resolve a login to its numeric
 // account ID (needed for ruleset bypass actors of type User).
 //
@@ -3235,6 +3233,8 @@ func (c *client) GetUser(login string) (*User, error) {
 	return &user, nil
 }
 
+// GetRepoRuleset gets a single repository ruleset by ID.
+//
 // See https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset
 func (c *client) GetRepoRuleset(org, repo string, rulesetID int) (*Ruleset, error) {
 	durationLogger := c.log("GetRepoRuleset", org, repo, rulesetID)

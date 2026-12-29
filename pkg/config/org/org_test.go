@@ -497,6 +497,44 @@ func TestPullRequestCreationCapValidate(t *testing.T) {
 	}
 }
 
+func TestRepoRulesetOwnershipRoundTrip(t *testing.T) {
+	const input = `
+orgs:
+  example:
+    repos:
+      unmanaged: {}
+      cleanup:
+        rulesets: []
+      managed:
+        rulesets:
+        - name: peribolos/reviews
+          enforcement: active
+          rules:
+          - type: pull_request
+            parameters:
+              required_approving_review_count: 1
+`
+	var config, got FullConfig
+	if err := yaml.Unmarshal([]byte(input), &config); err != nil {
+		t.Fatal(err)
+	}
+	data, err := yaml.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	repos := got.Orgs["example"].Repos
+	if repos["unmanaged"].Rulesets != nil || repos["cleanup"].Rulesets == nil || len(repos["cleanup"].Rulesets) != 0 {
+		t.Fatalf("lost distinction between omitted and empty rulesets: %s", data)
+	}
+	managed := repos["managed"].Rulesets
+	if len(managed) != 1 || len(managed[0].Rules) != 1 || string(managed[0].Rules[0].Parameters) != `{"required_approving_review_count":1}` {
+		t.Fatalf("lost rule parameters: %s", data)
+	}
+}
+
 func TestRepoUnmarshalYAML(t *testing.T) {
 	const configYAML = `
 orgs:
