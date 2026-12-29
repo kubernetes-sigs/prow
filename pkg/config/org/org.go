@@ -117,12 +117,12 @@ type Repo struct {
 // RepoRuleset declares a GitHub Ruleset for a repository, managed by peribolos.
 // See https://docs.github.com/en/rest/repos/rules
 type RepoRuleset struct {
-	Name         string                     `json:"name"`
-	Target       string                     `json:"target,omitempty"`
-	Enforcement  string                     `json:"enforcement"`
-	BypassActors []RepoRulesetBypassActor   `json:"bypass_actors,omitempty"`
-	Conditions   *github.RulesetConditions  `json:"conditions,omitempty"`
-	Rules        []github.RulesetRule       `json:"rules,omitempty"`
+	Name         string                    `json:"name"`
+	Target       string                    `json:"target,omitempty"`
+	Enforcement  string                    `json:"enforcement"`
+	BypassActors []RepoRulesetBypassActor  `json:"bypass_actors,omitempty"`
+	Conditions   *github.RulesetConditions `json:"conditions,omitempty"`
+	Rules        []github.RulesetRule      `json:"rules,omitempty"`
 }
 
 // RepoRulesetBypassActor extends github.RulesetBypassActor with a team_slug field

@@ -1974,9 +1974,9 @@ type RulesetDismissalActor struct {
 // RulesetRequest is the body for creating or updating a ruleset.
 // All fields are optional on update (partial update).
 type RulesetRequest struct {
-	Name         string               `json:"name,omitempty"`
-	Target       string               `json:"target,omitempty"`
-	Enforcement  string               `json:"enforcement,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Enforcement string `json:"enforcement,omitempty"`
 	// BypassActors is intentionally not omitempty: an empty slice must be sent as
 	// [] so an update that removes all bypass actors (e.g. expired bootstrap access)
 	// actually clears them instead of being omitted and leaving the old list.
