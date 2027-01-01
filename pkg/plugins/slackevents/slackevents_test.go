@@ -19,6 +19,7 @@ package slackevents
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 
@@ -612,9 +613,7 @@ func TestNotifyOnCLAIfMerged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			slackClient := &FakeClient{SentMessages: make(map[string][]string)}
 			fgc := fakegithub.NewFakeClient()
-			for sha, cs := range tc.statuses {
-				fgc.CombinedStatuses[sha] = cs
-			}
+			maps.Copy(fgc.CombinedStatuses, tc.statuses)
 			var ghc githubClient = fgc
 			if tc.statusErr {
 				ghc = statusErrorGitHubClient{FakeClient: fgc}
