@@ -673,8 +673,8 @@ type BranchToMilestone map[string]string
 type Slack struct {
 	MentionChannels []string       `json:"mentionchannels,omitempty"`
 	MergeWarnings   []MergeWarning `json:"mergewarnings,omitempty"`
-	// CLAAlerts configures Slack notifications for merged PRs carrying
-	// the cncf-cla: no label.
+	// CLAAlerts configures Slack notifications for PRs merged without a
+	// successful CLA commit status on their head commit.
 	CLAAlerts []CLAAlert `json:"claalerts,omitempty"`
 }
 
@@ -896,8 +896,8 @@ type MergeWarning struct {
 	ExemptBranches map[string][]string `json:"exempt_branches,omitempty"`
 }
 
-// CLAAlert configures Slack notifications for merged PRs carrying
-// the cncf-cla: no label.
+// CLAAlert configures Slack notifications for PRs merged without a
+// successful CLA commit status on their head commit.
 type CLAAlert struct {
 	// Repos is either of the form org/repo or just org.
 	Repos []string `json:"repos,omitempty"`

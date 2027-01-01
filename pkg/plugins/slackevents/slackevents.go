@@ -27,13 +27,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/prow/pkg/config"
 	"sigs.k8s.io/prow/pkg/github"
-	"sigs.k8s.io/prow/pkg/labels"
 	"sigs.k8s.io/prow/pkg/pluginhelp"
 	"sigs.k8s.io/prow/pkg/plugins"
 )
 
 const (
 	pluginName = "slackevents"
+
+	// claContextName is the commit status context set by the CLA checker.
+	// It must match the context the cla plugin reacts to.
+	claContextName = "EasyCLA"
 )
 
 var sigMatcher = regexp.MustCompile(`(?m)@kubernetes/sig-([\w-]*)-(misc|test-failures|bugs|feature-requests|proposals|pr-reviews|api-reviews)`)
@@ -44,6 +47,7 @@ type slackClient interface {
 
 type githubClient interface {
 	BotUserChecker() (func(candidate string) bool, error)
+	GetCombinedStatus(org, repo, ref string) (*github.CombinedStatus, error)
 }
 
 type client struct {
@@ -118,7 +122,7 @@ func helpProvider(config *plugins.Configuration, enabledRepos []config.OrgRepo) 
 			Description: `The slackevents plugin reacts to various GitHub events by commenting in Slack channels.
 <ol>
 <li>The plugin can create comments to alert on manual merges. Manual merges are merges made by a normal user instead of a bot or trusted user.</li>
-<li>The plugin can send Slack alerts when a PR carrying the "cncf-cla: no" label is merged.</li>
+<li>The plugin can send Slack alerts when a PR is merged without a successful CLA status on its head commit. This is a best-effort warning, as commit statuses can change after a PR merges.</li>
 <li>The plugin can create comments to reiterate SIG mentions like '@kubernetes/sig-testing-bugs' from GitHub.</li>
 </ol>`,
 			Config:  configInfo,
@@ -241,9 +245,13 @@ func echoToSlack(pc client, e github.GenericCommentEvent) error {
 }
 
 // notifyOnCLAIfMerged sends a Slack alert to all configured channels when a
-// PR carrying the "cncf-cla: no" label is merged. It reads labels directly
-// from the PullRequestEvent payload, which works regardless of merge strategy
-// (merge, squash, or rebase).
+// PR is merged without a successful CLA status. The commit status on the
+// original PR head SHA (carried by the PullRequestEvent payload) is the source
+// of truth, rather than the cncf-cla labels. This works regardless of merge
+// strategy (merge, squash, or rebase).
+//
+// This is a best-effort warning: statuses can change after a PR merges, and a
+// missing CLA status is not treated as a failure since it cannot be assessed.
 func notifyOnCLAIfMerged(pc client, pre github.PullRequestEvent) error {
 	// Only act on PRs that were actually merged, not just closed.
 	if pre.Action != github.PullRequestActionClosed || !pre.PullRequest.Merged {
@@ -260,15 +268,29 @@ func notifyOnCLAIfMerged(pc client, pre github.PullRequestEvent) error {
 		return nil
 	}
 
-	// Check whether the merged PR carries the "cncf-cla: no" label.
-	for _, l := range pre.PullRequest.Labels {
-		if l.Name != labels.ClaNo {
+	// Look up the CLA status on the original PR head commit.
+	org, repo := pre.Repo.Owner.Login, pre.Repo.Name
+	sha := pre.PullRequest.Head.SHA
+	combined, err := pc.GitHubClient.GetCombinedStatus(org, repo, sha)
+	if err != nil {
+		return fmt.Errorf("failed to get statuses for %s/%s@%s: %w", org, repo, sha, err)
+	}
+	if combined == nil {
+		return nil
+	}
+
+	for _, s := range combined.Statuses {
+		if s.Context != claContextName {
 			continue
 		}
+		if s.State == github.StatusSuccess {
+			return nil
+		}
 		msg := fmt.Sprintf(
-			"*Alert:* PR #%d merged with %q label by %s — %s",
+			"*Alert:* PR #%d merged without a successful %s status (state: %s) by %s — %s",
 			pre.Number,
-			labels.ClaNo,
+			claContextName,
+			s.State,
 			pre.PullRequest.User.Login,
 			pre.PullRequest.HTMLURL,
 		)
@@ -277,8 +299,9 @@ func notifyOnCLAIfMerged(pc client, pre github.PullRequestEvent) error {
 				return fmt.Errorf("failed to post CLA alert to %s: %w", ch, err)
 			}
 		}
-		break
+		return nil
 	}
+	// No CLA status found on the commit; nothing to alert on.
 	return nil
 }
 
