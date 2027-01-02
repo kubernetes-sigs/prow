@@ -143,6 +143,8 @@ func (foc *fakeOwnersClient) ParseFullConfig(path string) (repoowners.FullConfig
 }
 
 type fakeClient struct {
+	pr               *github.PullRequest
+	createdJobs      []prowapi.ProwJob
 	comments         []string
 	statuses         []github.Status
 	branchProtection *github.BranchProtection
@@ -161,9 +163,7 @@ type fakeClient struct {
 }
 
 func (c *fakeClient) presubmits(_, _ string, _ config.RefGetter, _ string) ([]config.Presubmit, error) {
-	var result []config.Presubmit
-	result = append(result, c.ps...)
-	return result, nil
+	return c.ps, nil
 }
 
 func (c *fakeClient) CreateComment(org, repo string, number int, comment string) error {
@@ -202,6 +202,9 @@ func (c *fakeClient) GetPullRequest(org, repo string, number int) (*github.PullR
 		return nil, fmt.Errorf("bad repo: %s", repo)
 	case number != fakePR:
 		return nil, fmt.Errorf("bad number: %d", number)
+	}
+	if c.pr != nil {
+		return c.pr, nil
 	}
 	var pr github.PullRequest
 	pr.Head.SHA = fakeSHA
@@ -276,12 +279,16 @@ func (c *fakeClient) UpdateCheckRun(org, repo string, checkRunId int64, checkRun
 }
 
 func (c *fakeClient) GetBranchProtection(org, repo, branch string) (*github.BranchProtection, error) {
+	base := fakeBaseRef
+	if c.pr != nil {
+		base = c.pr.Base.Ref
+	}
 	switch {
 	case org != fakeOrg:
 		return nil, fmt.Errorf("bad org: %s", org)
 	case repo != fakeRepo:
 		return nil, fmt.Errorf("bad repo: %s", repo)
-	case branch != fakeBaseRef:
+	case branch != base:
 		return nil, fmt.Errorf("bad branch: %s", branch)
 	}
 
@@ -311,6 +318,9 @@ func (c *fakeClient) HasPermission(org, repo, user string, roles ...string) (boo
 func (c *fakeClient) GetRef(org, repo, ref string) (string, error) {
 	if repo == "fail-ref" {
 		return "", errors.New("injected GetRef error")
+	}
+	if c.pr != nil && ref != "heads/"+c.pr.Base.Ref {
+		return "", fmt.Errorf("bad ref: %s", ref)
 	}
 	return fakeBaseSHA, nil
 }
@@ -346,6 +356,7 @@ func (c *fakeClient) Create(_ context.Context, pj *prowapi.ProwJob, _ metav1.Cre
 		return pj, errors.New("injected CreateProwJob error")
 	}
 	c.jobs.Insert(pj.Spec.Context)
+	c.createdJobs = append(c.createdJobs, *pj.DeepCopy())
 	return pj, nil
 }
 
@@ -431,6 +442,32 @@ func TestAuthorizedUser(t *testing.T) {
 }
 
 func TestHandle(t *testing.T) {
+	const (
+		branchContext = "soak-gate"
+		mainJob       = "main-soak-gate"
+		releaseJob    = "release-soak-gate"
+	)
+	branchPresubmits := []config.Presubmit{
+		{
+			JobBase:  config.JobBase{Name: mainJob},
+			Brancher: config.Brancher{Branches: []string{"^main$"}},
+			Reporter: config.Reporter{Context: branchContext},
+		},
+		{
+			JobBase:  config.JobBase{Name: releaseJob},
+			Brancher: config.Brancher{Branches: []string{"^" + fakeBaseRef + "$"}},
+			Reporter: config.Reporter{Context: branchContext},
+		},
+	}
+	if err := config.SetPresubmitRegexes(branchPresubmits); err != nil {
+		t.Fatalf("compile presubmit regexes: %v", err)
+	}
+	offBranch := testPresubmitJob(mainJob, branchContext, fakeSHA, prowapi.PendingState, false, true, fakePR)
+	offBranch.Spec.Refs.BaseRef = "main"
+	failed := github.Status{Context: branchContext, State: github.StatusFailure}
+	overridden := github.Status{Context: branchContext, State: github.StatusSuccess, Description: statusDescription(adminUser)}
+	passing := github.Status{Context: branchContext, State: github.StatusSuccess}
+
 	cases := []struct {
 		name               string
 		action             github.GenericCommentEventAction
@@ -440,6 +477,7 @@ func TestHandle(t *testing.T) {
 		contexts           []github.Status
 		branchProtection   *github.BranchProtection
 		presubmits         []config.Presubmit
+		prowJobs           []prowapi.ProwJob
 		user               string
 		number             int
 		expected           []github.Status
@@ -453,6 +491,38 @@ func TestHandle(t *testing.T) {
 		checkruns          *github.CheckRunList
 		usesAppsAuth       bool
 	}{
+		{
+			name:       "recognizes the eligible branch job alias",
+			comment:    "/override " + releaseJob,
+			contexts:   []github.Status{failed},
+			presubmits: branchPresubmits,
+			expected:   []github.Status{overridden},
+			jobs:       sets.New(branchContext),
+		},
+		{
+			name:          "rejects an off-branch job-only alias",
+			comment:       "/override " + mainJob,
+			contexts:      []github.Status{failed},
+			presubmits:    branchPresubmits,
+			expected:      []github.Status{failed},
+			checkComments: []string{"The following unknown contexts/checkruns were given:\n - `" + mainJob + "`"},
+		},
+		{
+			name:          "recognizes the already-passing branch job alias",
+			comment:       "/override " + releaseJob,
+			contexts:      []github.Status{passing},
+			presubmits:    branchPresubmits,
+			expected:      []github.Status{passing},
+			checkComments: []string{"`" + releaseJob + "` is already passing"},
+		},
+		{
+			name:       "overrides a raw status with only an off-branch presubmit",
+			comment:    "/override " + branchContext,
+			contexts:   []github.Status{failed},
+			presubmits: branchPresubmits[:1],
+			prowJobs:   []prowapi.ProwJob{offBranch},
+			expected:   []github.Status{overridden},
+		},
 		{
 			name:    "successfully override failure",
 			comment: "/override broken-test",
@@ -615,17 +685,19 @@ func TestHandle(t *testing.T) {
 			usesAppsAuth: true,
 		},
 		{
-			name:    "successfully override in-progress checkrun",
-			comment: "/override soak-gate",
+			name:       "overrides an external in-progress check with only an off-branch presubmit",
+			comment:    "/override soak-gate",
+			presubmits: branchPresubmits[:1],
+			prowJobs:   []prowapi.ProwJob{offBranch},
 			checkruns: &github.CheckRunList{
 				CheckRuns: []github.CheckRun{
-					{Name: "soak-gate", Status: "in_progress", StartedAt: "1800 BC"},
+					{Name: "soak-gate", HeadSHA: fakeSHA, Status: "in_progress", StartedAt: "1800 BC", App: github.App{ID: 77, Slug: "external"}},
 				},
 			},
 			expected: []github.Status{},
 			expectedCheckRuns: &github.CheckRunList{
 				CheckRuns: []github.CheckRun{
-					{Name: "soak-gate", Status: "in_progress", StartedAt: "1800 BC"},
+					{Name: "soak-gate", HeadSHA: fakeSHA, Status: "in_progress", StartedAt: "1800 BC", App: github.App{ID: 77, Slug: "external"}},
 					{ID: 1, Name: "soak-gate", HeadSHA: fakeSHA, Status: "completed", CompletedAt: "1800 BC", Conclusion: "success", App: fakeProwApp, Output: github.CheckRunOutput{
 						Title:   "Prow override - soak-gate",
 						Summary: "Prow has received override command for the soak-gate checkrun.",
@@ -1583,6 +1655,7 @@ func TestHandle(t *testing.T) {
 				statuses:         tc.contexts,
 				branchProtection: tc.branchProtection,
 				ps:               tc.presubmits,
+				prowJobs:         append([]prowapi.ProwJob(nil), tc.prowJobs...),
 				jobs:             sets.Set[string]{},
 				owners:           froc,
 				checkruns:        tc.checkruns,
@@ -1608,6 +1681,9 @@ func TestHandle(t *testing.T) {
 			case !reflect.DeepEqual(fc.checkruns, tc.expectedCheckRuns):
 				t.Errorf("expected checkruns differs from actual: %s", cmp.Diff(fc.checkruns, tc.expectedCheckRuns))
 
+			}
+			if diff := cmp.Diff(tc.prowJobs, fc.prowJobs); diff != "" {
+				t.Errorf("active ProwJobs mismatch (-want +got):\n%s", diff)
 			}
 			for _, expectedComment := range tc.checkComments {
 				if !strings.Contains(strings.Join(fc.comments, "\n"), expectedComment) {
@@ -2424,6 +2500,106 @@ func TestAbortJobsOnOverride(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantProwJobs, fc.prowJobs); diff != "" {
 				t.Errorf("prowjobs mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestHandleBranchScopedPresubmits(t *testing.T) {
+	const (
+		sharedContext = "ci/verify"
+		mainJob       = "main-presubmit"
+		releaseJob    = "release-presubmit"
+		releaseBranch = "release-1.10"
+		headRef       = "contributor-topic"
+		repoURL       = "https://github.example/" + fakeOrg + "/" + fakeRepo
+	)
+	presubmits := []config.Presubmit{
+		{
+			JobBase:  config.JobBase{Name: mainJob},
+			Brancher: config.Brancher{Branches: []string{"^main$"}},
+			Reporter: config.Reporter{Context: sharedContext},
+		},
+		{
+			JobBase:  config.JobBase{Name: releaseJob},
+			Brancher: config.Brancher{Branches: []string{"^release-1[.]10$"}},
+			Reporter: config.Reporter{Context: sharedContext},
+		},
+	}
+	if err := config.SetPresubmitRegexes(presubmits); err != nil {
+		t.Fatalf("compile presubmit regexes: %v", err)
+	}
+
+	cases := []struct {
+		name, base, target, wantJob string
+	}{
+		{name: "release context", base: releaseBranch, target: sharedContext, wantJob: releaseJob},
+		{name: "main context", base: "main", target: sharedContext, wantJob: mainJob},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			main := testPresubmitJob(mainJob, sharedContext, fakeSHA, prowapi.PendingState, false, true, fakePR)
+			main.Spec.Refs.BaseRef = "main"
+			release := testPresubmitJob(releaseJob, sharedContext, fakeSHA, prowapi.PendingState, false, true, fakePR)
+			release.Spec.Refs.BaseRef = releaseBranch
+			repo := github.Repo{Owner: github.User{Login: fakeOrg}, Name: fakeRepo, HTMLURL: repoURL}
+			fc := &fakeClient{
+				pr: &github.PullRequest{
+					Number: fakePR,
+					Base:   github.PullRequestBranch{Ref: tc.base, Repo: repo},
+					Head:   github.PullRequestBranch{Ref: headRef, SHA: fakeSHA},
+				},
+				statuses: []github.Status{{Context: sharedContext, State: github.StatusFailure}},
+				ps:       presubmits,
+				jobs:     sets.New[string](),
+				prowJobs: []prowapi.ProwJob{main, release},
+			}
+			event := github.GenericCommentEvent{
+				Repo: repo, User: github.User{Login: adminUser}, Body: "/override " + tc.target,
+				Number: fakePR, IsPR: true, IssueState: "open", Action: github.GenericCommentActionCreated,
+			}
+
+			if err := handle(fc, logrus.WithField("plugin", pluginName), &event, plugins.Override{}, false); err != nil {
+				t.Fatalf("override failed: %v", err)
+			}
+
+			if len(fc.createdJobs) != 1 {
+				t.Errorf("created %d ProwJobs, want 1", len(fc.createdJobs))
+			} else {
+				got := fc.createdJobs[0]
+				if got.Spec.Job != tc.wantJob || got.Spec.Context != sharedContext {
+					t.Errorf("synthetic ProwJob job/context = %q/%q, want %q/%q", got.Spec.Job, got.Spec.Context, tc.wantJob, sharedContext)
+				}
+				if got.Status.State != prowapi.SuccessState || !got.Complete() {
+					t.Errorf("synthetic ProwJob has state %q and completion %v, want completed success", got.Status.State, got.Status.CompletionTime)
+				}
+				wantRefs := &prowapi.Refs{
+					Org: fakeOrg, Repo: fakeRepo, RepoLink: repoURL,
+					BaseRef: tc.base, BaseSHA: fakeBaseSHA, BaseLink: repoURL + "/commit/" + fakeBaseSHA,
+					Pulls: []prowapi.Pull{{
+						Number: fakePR, HeadRef: headRef, SHA: fakeSHA,
+						CommitLink: fmt.Sprintf("%s/pull/%d/commits/%s", repoURL, fakePR, fakeSHA),
+					}},
+				}
+				if diff := cmp.Diff(wantRefs, got.Spec.Refs); diff != "" {
+					t.Errorf("synthetic ProwJob refs mismatch (-want +got):\n%s", diff)
+				}
+			}
+			wantStatuses := []github.Status{{Context: sharedContext, State: github.StatusSuccess, Description: statusDescription(adminUser)}}
+			if diff := cmp.Diff(wantStatuses, fc.statuses); diff != "" {
+				t.Errorf("statuses mismatch (-want +got):\n%s", diff)
+			}
+			wantJobs := []prowapi.ProwJob{main, release}
+			for i, job := range wantJobs {
+				if job.Spec.Job == tc.wantJob {
+					wantJobs[i] = aborted(job)
+				}
+			}
+			if diff := cmp.Diff(wantJobs, fc.prowJobs); diff != "" {
+				t.Errorf("active ProwJobs mismatch (-want +got):\n%s", diff)
+			}
+			if got := []string{presubmits[0].Name, presubmits[1].Name}; !reflect.DeepEqual(got, []string{mainJob, releaseJob}) {
+				t.Errorf("shared presubmit input changed: %v", got)
 			}
 		})
 	}

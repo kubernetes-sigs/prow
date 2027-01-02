@@ -532,11 +532,18 @@ func handle(oc overrideClient, log *logrus.Entry, e *github.GenericCommentEvent,
 	}
 
 	baseSHAGetter := shaGetterFactory(oc, org, repo, pr.Base.Ref)
-	presubmits, err := oc.presubmits(org, repo, baseSHAGetter, sha)
+	configuredPresubmits, err := oc.presubmits(org, repo, baseSHAGetter, sha)
 	if err != nil {
 		msg := "Failed to get presubmits"
 		log.WithError(err).Error(msg)
 		return oc.CreateComment(org, repo, number, plugins.FormatResponseRaw(e.Body, e.HTMLURL, user, msg))
+	}
+
+	presubmits := make([]config.Presubmit, 0, len(configuredPresubmits))
+	for _, job := range configuredPresubmits {
+		if job.CouldRun(pr.Base.Ref) {
+			presubmits = append(presubmits, job)
+		}
 	}
 
 	contexts := sets.New[string]()
