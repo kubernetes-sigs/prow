@@ -221,6 +221,10 @@ func TestGetPullCommitHash(t *testing.T) {
 			commitHash: "0f9c2e5b8a7d6c4b3a291807f6e5d4c3b2a1908f7e6d5c4b3a2918070f6e5d4c",
 		},
 		{
+			pull:       "release/v1.0:5b30685f6bbf7a0bfef3fa8f2ebe2626ec1df391,54884:d1e309d8d10388000a34b1f705fd78c648ea5faa",
+			commitHash: "d1e309d8d10388000a34b1f705fd78c648ea5faa",
+		},
+		{
 			pull:   "main:6c1db48d6911675873b25457dbe61adca0d428a0,pullre:4905771e4f06c00385d7b1ac3c6de76f173e0212",
 			expErr: true,
 		},
