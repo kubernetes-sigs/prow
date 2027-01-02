@@ -1884,3 +1884,59 @@ type OrganizationRoleAssignment struct {
 func (a OrganizationRoleAssignment) IsDirect() bool {
 	return a.Assignment != RoleAssignmentIndirect
 }
+
+// Ruleset represents a GitHub repository or organization ruleset.
+// See https://docs.github.com/en/rest/repos/rules
+type Ruleset struct {
+	ID                   int                  `json:"id"`
+	Name                 string               `json:"name"`
+	Target               string               `json:"target,omitempty"`
+	Enforcement          string               `json:"enforcement"`
+	SourceType           string               `json:"source_type,omitempty"`
+	Source               string               `json:"source,omitempty"`
+	NodeID               string               `json:"node_id,omitempty"`
+	BypassActors         []RulesetBypassActor `json:"bypass_actors,omitempty"`
+	Conditions           *RulesetConditions   `json:"conditions,omitempty"`
+	Rules                []RulesetRule        `json:"rules,omitempty"`
+	CurrentUserCanBypass string               `json:"current_user_can_bypass,omitempty"`
+	CreatedAt            string               `json:"created_at,omitempty"`
+	UpdatedAt            string               `json:"updated_at,omitempty"`
+}
+
+// RulesetBypassActor specifies an actor that can bypass ruleset rules.
+type RulesetBypassActor struct {
+	ActorID    *int   `json:"actor_id"`
+	ActorType  string `json:"actor_type"`
+	BypassMode string `json:"bypass_mode"`
+}
+
+// RulesetConditions specifies which refs a repository ruleset applies to.
+type RulesetConditions struct {
+	RefName *RulesetRefNameCondition `json:"ref_name,omitempty"`
+}
+
+// RulesetRefNameCondition specifies branch/tag patterns to include or exclude.
+type RulesetRefNameCondition struct {
+	Include []string `json:"include"`
+	Exclude []string `json:"exclude"`
+}
+
+// RulesetRule is a single rule within a ruleset.
+// Parameters is type-specific; use json.RawMessage to defer parsing.
+type RulesetRule struct {
+	Type       string          `json:"type"`
+	Parameters json.RawMessage `json:"parameters,omitempty"`
+}
+
+// RulesetRequest is the body for creating or updating a ruleset.
+type RulesetRequest struct {
+	Name        string `json:"name,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Enforcement string `json:"enforcement,omitempty"`
+	// BypassActors is intentionally not omitempty: an empty slice must be sent as
+	// [] so an update that removes all bypass actors (e.g. expired bootstrap access)
+	// actually clears them instead of being omitted and leaving the old list.
+	BypassActors []RulesetBypassActor `json:"bypass_actors"`
+	Conditions   *RulesetConditions   `json:"conditions,omitempty"`
+	Rules        []RulesetRule        `json:"rules,omitempty"`
+}

@@ -23,6 +23,7 @@ import (
 	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -60,6 +61,8 @@ type options struct {
 	fixTeamRepos          bool
 	fixRepos              bool
 	fixCollaborators      bool
+	fixRulesets           bool
+	allowRulesetDeletion  bool
 	fixOrgRoles           bool
 	ignoreInvitees        bool
 	ignoreSecretTeams     bool
@@ -100,6 +103,8 @@ func (o *options) parseArgs(flags *flag.FlagSet, args []string) error {
 	flags.BoolVar(&o.fixTeamRepos, "fix-team-repos", false, "Add/remove team permissions on repos if set")
 	flags.BoolVar(&o.fixRepos, "fix-repos", false, "Create/update repositories if set")
 	flags.BoolVar(&o.fixCollaborators, "fix-collaborators", false, "Add/remove/update repository collaborators if set")
+	flags.BoolVar(&o.fixRulesets, "fix-rulesets", false, "Reconcile explicitly configured repository rulesets")
+	flags.BoolVar(&o.allowRulesetDeletion, "allow-ruleset-deletion", false, "Allow --fix-rulesets to remove stale peribolos/ rulesets after desired rulesets converge")
 	flags.BoolVar(&o.fixOrgRoles, "fix-org-roles", false, "Assign/remove organization roles to teams and users if set")
 	flags.BoolVar(&o.allowRepoArchival, "allow-repo-archival", false, "If set, archiving repos is allowed while updating repos")
 	flags.BoolVar(&o.allowRepoPublish, "allow-repo-publish", false, "If set, changing repository visibility to public is allowed while updating repos")
@@ -1405,35 +1410,46 @@ func configureOrg(opt options, client github.Client, orgName string, orgConfig o
 
 	if !opt.fixTeams {
 		logrus.Infof("Skipping team and team member configuration")
-		return nil
-	}
-
-	// Find the id and current state of each declared team (create/delete as necessary)
-	githubTeams, ignoredTeamSlugs, ignoredSecretTeamSlugs, err := configureTeams(client, orgName, orgConfig, opt.maximumDelta, opt.ignoreSecretTeams, opt.ignoreEnterpriseTeams, report)
-	if err != nil {
-		return fmt.Errorf("failed to configure %s teams: %w", orgName, err)
-	}
-
-	for name, team := range orgConfig.Teams {
-		err := configureTeamAndMembers(opt, client, githubTeams, name, orgName, team, nil, report)
+	} else {
+		// Find the id and current state of each declared team (create/delete as necessary)
+		githubTeams, ignoredTeamSlugs, ignoredSecretTeamSlugs, err := configureTeams(client, orgName, orgConfig, opt.maximumDelta, opt.ignoreSecretTeams, opt.ignoreEnterpriseTeams, report)
 		if err != nil {
 			return fmt.Errorf("failed to configure %s teams: %w", orgName, err)
 		}
 
-		if !opt.fixTeamRepos {
-			logrus.Infof("Skipping team repo permissions configuration")
-			continue
+		for name, team := range orgConfig.Teams {
+			err := configureTeamAndMembers(opt, client, githubTeams, name, orgName, team, nil, report)
+			if err != nil {
+				return fmt.Errorf("failed to configure %s teams: %w", orgName, err)
+			}
+
+			if !opt.fixTeamRepos {
+				logrus.Infof("Skipping team repo permissions configuration")
+				continue
+			}
+			if err := configureTeamRepos(client, githubTeams, name, orgName, team, report); err != nil {
+				return fmt.Errorf("failed to configure %s team %s repos: %w", orgName, name, err)
+			}
 		}
-		if err := configureTeamRepos(client, githubTeams, name, orgName, team, report); err != nil {
-			return fmt.Errorf("failed to configure %s team %s repos: %w", orgName, name, err)
+
+		// Configure organization roles
+		if !opt.fixOrgRoles {
+			logrus.Infof("Skipping organization roles configuration")
+		} else if err := configureOrgRoles(client, orgName, orgConfig, githubTeams, ignoredTeamSlugs, ignoredSecretTeamSlugs, invitees, report); err != nil {
+			return fmt.Errorf("failed to configure %s organization roles: %w", orgName, err)
 		}
 	}
 
-	// Configure organization roles
-	if !opt.fixOrgRoles {
-		logrus.Infof("Skipping organization roles configuration")
-	} else if err := configureOrgRoles(client, orgName, orgConfig, githubTeams, ignoredTeamSlugs, ignoredSecretTeamSlugs, invitees, report); err != nil {
-		return fmt.Errorf("failed to configure %s organization roles: %w", orgName, err)
+	// Configure repository rulesets (after teams so team-repo permissions are in place)
+	if !opt.fixRulesets {
+		logrus.Info("Skipping repository rulesets configuration")
+	} else {
+		reconciler := newRulesetReconciler(client, orgName)
+		for _, repoName := range slices.Sorted(maps.Keys(orgConfig.Repos)) {
+			if err := reconciler.configureRepoRulesets(repoName, orgConfig.Repos[repoName].Rulesets, opt.allowRulesetDeletion, report); err != nil {
+				return fmt.Errorf("failed to configure %s/%s rulesets: %w", orgName, repoName, err)
+			}
+		}
 	}
 
 	return nil

@@ -42,6 +42,7 @@ const (
 	kindTeamMember   = "team_member"
 	kindTeamRepo     = "team_repo"
 	kindRepo         = "repo"
+	kindRuleset      = "ruleset"
 	kindCollaborator = "collaborator"
 	kindOrgRoleTeam  = "org_role_team"
 	kindOrgRoleUser  = "org_role_user"
@@ -73,12 +74,13 @@ type change struct {
 	// Scope is the containing object for nested changes. It is empty for
 	// org-level kinds (org_meta, org_member, team, repo). Otherwise:
 	//   - team_member, team_repo: the config team name.
-	//   - collaborator:           the repo name.
+	//   - collaborator, ruleset:  the repo name.
 	//   - org_role_team,
 	//     org_role_user:          the role name.
 	Scope string `json:"scope,omitempty"`
 	// Target is the object acted on. Its form depends on Kind:
 	//   - org_meta:                 the org name.
+	//   - ruleset:                  the full managed ruleset name.
 	//   - org_member, team_member,
 	//     collaborator,
 	//     org_role_user:            the login, normalized to lower case (via
