@@ -660,6 +660,15 @@ sigmention:
     # Compiles into Re during config load.
     regexp: ' '
 slack:
+    # CLAAlerts configures Slack notifications for PRs merged without a
+    # successful CLA commit status on their head commit.
+    claalerts:
+        - # Channels is the list of Slack channels to notify.
+          channels:
+            - ""
+          # Repos is either of the form org/repo or just org.
+          repos:
+            - ""
     mentionchannels:
         - ""
     mergewarnings:

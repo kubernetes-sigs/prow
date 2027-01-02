@@ -18,6 +18,8 @@ package slackevents
 
 import (
 	"encoding/json"
+	"errors"
+	"maps"
 	"strings"
 	"testing"
 
@@ -349,6 +351,12 @@ func TestHelpProvider(t *testing.T) {
 							},
 						},
 					},
+					CLAAlerts: []plugins.CLAAlert{
+						{
+							Repos:    []string{"org2/repo"},
+							Channels: []string{"cla-alerts"},
+						},
+					},
 				},
 			},
 			enabledRepos: enabledRepos,
@@ -359,6 +367,290 @@ func TestHelpProvider(t *testing.T) {
 			_, err := helpProvider(c.config, c.enabledRepos)
 			if err != nil && !c.err {
 				t.Fatalf("helpProvider error: %v", err)
+			}
+		})
+	}
+}
+
+// statusErrorGitHubClient is a fake GitHub client whose status lookup fails.
+type statusErrorGitHubClient struct {
+	*fakegithub.FakeClient
+}
+
+func (statusErrorGitHubClient) GetCombinedStatus(_, _, _ string) (*github.CombinedStatus, error) {
+	return nil, errors.New("boom")
+}
+
+func TestNotifyOnCLAIfMerged(t *testing.T) {
+	const (
+		org     = "kubernetes"
+		repo    = "test-repo"
+		prURL   = "https://github.com/kubernetes/test-repo/pull/42"
+		merger  = "contributor"
+		headSHA = "abc123"
+	)
+
+	basePR := github.PullRequestEvent{
+		Action: github.PullRequestActionClosed,
+		Number: 42,
+		PullRequest: github.PullRequest{
+			Number:  42,
+			Merged:  true,
+			HTMLURL: prURL,
+			User:    github.User{Login: merger},
+			Head:    github.PullRequestBranch{SHA: headSHA},
+		},
+		Repo: github.Repo{
+			Name:  repo,
+			Owner: github.User{Login: org},
+		},
+	}
+
+	msgFor := func(state string) string {
+		return `*Alert:* PR #42 merged without a successful EasyCLA status (state: ` + state + `) by contributor — https://github.com/kubernetes/test-repo/pull/42`
+	}
+	expectedMsg := msgFor(github.StatusFailure)
+
+	failingStatuses := map[string]*github.CombinedStatus{
+		headSHA: {SHA: headSHA, Statuses: []github.Status{
+			{Context: "pull-test", State: github.StatusSuccess},
+			{Context: claContextName, State: github.StatusFailure},
+		}},
+	}
+
+	testcases := []struct {
+		name             string
+		event            github.PullRequestEvent
+		claAlerts        []plugins.CLAAlert
+		statuses         map[string]*github.CombinedStatus
+		statusErr        bool
+		expectErr        bool
+		expectedMessages map[string][]string
+	}{
+		{
+			name:  "merged PR with failing CLA status sends alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: failingStatuses,
+			expectedMessages: map[string][]string{
+				"cla-alerts": {expectedMsg},
+			},
+		},
+		{
+			name:  "merged PR with pending CLA status sends alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: map[string]*github.CombinedStatus{
+				headSHA: {SHA: headSHA, Statuses: []github.Status{{Context: claContextName, State: github.StatusPending}}},
+			},
+			expectedMessages: map[string][]string{
+				"cla-alerts": {msgFor(github.StatusPending)},
+			},
+		},
+		{
+			name:  "merged PR with error CLA status sends alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: map[string]*github.CombinedStatus{
+				headSHA: {SHA: headSHA, Statuses: []github.Status{{Context: claContextName, State: github.StatusError}}},
+			},
+			expectedMessages: map[string][]string{
+				"cla-alerts": {msgFor(github.StatusError)},
+			},
+		},
+		{
+			name:  "merged PR with successful CLA status sends no alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: map[string]*github.CombinedStatus{
+				headSHA: {SHA: headSHA, Statuses: []github.Status{{Context: claContextName, State: github.StatusSuccess}}},
+			},
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name:  "merged PR with no CLA status sends no alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: map[string]*github.CombinedStatus{
+				headSHA: {SHA: headSHA, Statuses: []github.Status{{Context: "pull-test", State: github.StatusFailure}}},
+			},
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name:  "no statuses at all for the head SHA sends no alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name:  "CLA status on a different SHA is ignored",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: map[string]*github.CombinedStatus{
+				"other-sha": {SHA: "other-sha", Statuses: []github.Status{{Context: claContextName, State: github.StatusFailure}}},
+			},
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name: "cncf-cla: no label alone does not trigger an alert",
+			event: func() github.PullRequestEvent {
+				e := basePR
+				e.PullRequest.Labels = []github.Label{{Name: "cncf-cla: no"}}
+				return e
+			}(),
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: map[string]*github.CombinedStatus{
+				headSHA: {SHA: headSHA, Statuses: []github.Status{{Context: claContextName, State: github.StatusSuccess}}},
+			},
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name:  "status lookup failure returns an error and sends no alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statusErr:        true,
+			expectErr:        true,
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name: "closed but not merged PR sends no alert",
+			event: func() github.PullRequestEvent {
+				e := basePR
+				e.PullRequest.Merged = false
+				return e
+			}(),
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses:         failingStatuses,
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name: "non-closed action sends no alert",
+			event: func() github.PullRequestEvent {
+				e := basePR
+				e.Action = github.PullRequestActionOpened
+				return e
+			}(),
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses:         failingStatuses,
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name:  "repo not in config sends no alert",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/other-repo"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses:         failingStatuses,
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name:             "no CLAAlerts configured sends no alert",
+			event:            basePR,
+			claAlerts:        []plugins.CLAAlert{},
+			statuses:         failingStatuses,
+			expectedMessages: map[string][]string{},
+		},
+		{
+			name:  "org-level config matches all repos in org",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes"}, Channels: []string{"cla-alerts"}},
+			},
+			statuses: failingStatuses,
+			expectedMessages: map[string][]string{
+				"cla-alerts": {expectedMsg},
+			},
+		},
+		{
+			name:  "alert sent to multiple channels",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"cla-alerts", "sig-contribex"}},
+			},
+			statuses: failingStatuses,
+			expectedMessages: map[string][]string{
+				"cla-alerts":    {expectedMsg},
+				"sig-contribex": {expectedMsg},
+			},
+		},
+		{
+			name:  "exact repo match takes precedence over org-level",
+			event: basePR,
+			claAlerts: []plugins.CLAAlert{
+				{Repos: []string{"kubernetes/test-repo"}, Channels: []string{"exact-channel"}},
+				{Repos: []string{"kubernetes"}, Channels: []string{"org-channel"}},
+			},
+			statuses: failingStatuses,
+			expectedMessages: map[string][]string{
+				"exact-channel": {expectedMsg},
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			slackClient := &FakeClient{SentMessages: make(map[string][]string)}
+			fgc := fakegithub.NewFakeClient()
+			maps.Copy(fgc.CombinedStatuses, tc.statuses)
+			var ghc githubClient = fgc
+			if tc.statusErr {
+				ghc = statusErrorGitHubClient{FakeClient: fgc}
+			}
+			pc := client{
+				GitHubClient: ghc,
+				SlackConfig:  plugins.Slack{CLAAlerts: tc.claAlerts},
+				SlackClient:  slackClient,
+			}
+
+			err := notifyOnCLAIfMerged(pc, tc.event)
+			if tc.expectErr != (err != nil) {
+				t.Fatalf("expected error: %t, got: %v", tc.expectErr, err)
+			}
+
+			if len(slackClient.SentMessages) != len(tc.expectedMessages) {
+				t.Errorf("channel count mismatch: expected %d, got %d\nExpected: %v\nGot:      %v",
+					len(tc.expectedMessages), len(slackClient.SentMessages),
+					tc.expectedMessages, slackClient.SentMessages)
+				return
+			}
+			for ch, wantMsgs := range tc.expectedMessages {
+				gotMsgs, ok := slackClient.SentMessages[ch]
+				if !ok {
+					t.Errorf("expected message to channel %q but none sent", ch)
+					continue
+				}
+				if len(gotMsgs) != len(wantMsgs) {
+					t.Errorf("channel %q: expected %d messages, got %d", ch, len(wantMsgs), len(gotMsgs))
+					continue
+				}
+				for i := range wantMsgs {
+					if gotMsgs[i] != wantMsgs[i] {
+						t.Errorf("channel %q message %d mismatch:\nExpected: %q\nGot:      %q",
+							ch, i, wantMsgs[i], gotMsgs[i])
+					}
+				}
 			}
 		})
 	}
