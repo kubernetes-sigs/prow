@@ -19,6 +19,38 @@ Horologium supports two scheduling modes for periodic jobs:
   previous run's completion time.
 * `cron`: run when the configured cron schedule fires.
 
+### Spreading interval periodics
+
+By default an `interval` periodic is scheduled relative to the start of its own
+previous run. That makes the schedule self-referential: any set of jobs that
+ever starts together stays together forever, and the whole group drifts later
+as a block. A Prow instance that adds many `interval: 168h` jobs at once, or
+restarts Horologium with no ProwJob history, ends up with a weekly herd that
+cannot disperse on its own. On large instances this concentrates cloud-quota
+and lease demand into a few minutes per week.
+
+Setting `spread_interval_periodics` gives each `interval` periodic a stable
+wall-clock slot instead of a relative one:
+
+```yaml
+horologium:
+  spread_interval_periodics: true
+```
+
+A job then runs at `k*interval + phase`, counted from the Unix epoch, where
+`phase` is derived from a hash of the job name. Because the Unix epoch was a
+Thursday and `168h` is exactly a week, a weekly job acquires a fixed weekday and
+time of day and keeps it — as if it had been given a cron expression that nobody
+had to write. A job on `interval: 24h` likewise gets a fixed time of day.
+
+Each job still runs exactly as often as before, so no job config changes. What
+changes is *when* within the interval it runs. The phase is unique per job name
+and identical across restarts and replicas, so a herd disperses after one
+interval and never re-forms, and schedules no longer drift.
+
+`minimum_interval` is deliberately unaffected: it is defined relative to the
+previous run's *completion*, so it has no fixed grid to anchor to.
+
 Horologium retains the latest ProwJob for each active periodic job so it can
 determine whether the next run should start. Sinker uses the same latest-run
 information to avoid garbage-collecting the latest active periodic ProwJob.

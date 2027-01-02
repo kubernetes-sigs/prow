@@ -680,3 +680,136 @@ func TestSyncStatsAndPerJobLogLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestIntervalPhase(t *testing.T) {
+	t.Parallel()
+	const week = 168 * time.Hour
+	// Phases must be stable, in range, and independent between jobs.
+	if got, want := intervalPhase("some-job", week), intervalPhase("some-job", week); got != want {
+		t.Errorf("phase is not stable: %v != %v", got, want)
+	}
+	if p := intervalPhase("some-job", 0); p != 0 {
+		t.Errorf("expected zero phase for a zero interval, got %v", p)
+	}
+	seen := map[time.Duration]int{}
+	for _, name := range []string{"a", "b", "c", "periodic-ci-e2e-gcp-ovn", "periodic-ci-e2e-gcp-ovn-upgrade"} {
+		p := intervalPhase(name, week)
+		if p < 0 || p >= week {
+			t.Errorf("phase for %q = %v, want [0, %v)", name, p, week)
+		}
+		seen[p]++
+	}
+	if len(seen) != 5 {
+		t.Errorf("expected 5 distinct phases, got %d: %v", len(seen), seen)
+	}
+}
+
+func TestLastAnchoredTick(t *testing.T) {
+	t.Parallel()
+	const day = 24 * time.Hour
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		now   time.Time
+		phase time.Duration
+		want  time.Time
+	}{
+		{"exactly on a tick", base.Add(6 * time.Hour), 6 * time.Hour, base.Add(6 * time.Hour)},
+		{"just after a tick", base.Add(6*time.Hour + time.Minute), 6 * time.Hour, base.Add(6 * time.Hour)},
+		{"just before a tick", base.Add(6*time.Hour - time.Minute), 6 * time.Hour, base.Add(-18 * time.Hour)},
+		{"zero phase", base.Add(13 * time.Hour), 0, base},
+	} {
+		if got := lastAnchoredTick(tc.now, day, tc.phase); !got.Equal(tc.want) {
+			t.Errorf("%s: lastAnchoredTick = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// The grid must be exactly one interval apart and never ahead of now.
+	now := base.Add(37 * time.Hour)
+	tick := lastAnchoredTick(now, day, 5*time.Hour)
+	if tick.After(now) {
+		t.Errorf("tick %v is after now %v", tick, now)
+	}
+	if d := now.Sub(tick); d >= day {
+		t.Errorf("tick is %v before now, want less than one interval", d)
+	}
+}
+
+func TestSyncSpreadIntervalPeriodics(t *testing.T) {
+	const week = 168 * time.Hour
+	// Two jobs that have always run together, as an `interval` herd does.
+	names := []string{"herd-job-a", "herd-job-b"}
+	newCfg := func(spread bool) config.Config {
+		cfg := config.Config{
+			ProwConfig: config.ProwConfig{
+				ProwJobNamespace: "prowjobs",
+				Horologium:       config.Horologium{SpreadIntervalPeriodics: spread},
+			},
+			JobConfig: config.JobConfig{Periodics: []config.Periodic{
+				{JobBase: config.JobBase{Name: names[0]}, Interval: "168h"},
+				{JobBase: config.JobBase{Name: names[1]}, Interval: "168h"},
+			}},
+		}
+		cfg.Periodics[0].SetInterval(week)
+		cfg.Periodics[1].SetInterval(week)
+		return cfg
+	}
+	finished := func(name string, started time.Time) client.Object {
+		completed := metav1.NewTime(started.Add(time.Hour))
+		return &prowapi.ProwJob{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-run", Namespace: "prowjobs"},
+			Spec:       prowapi.ProwJobSpec{Type: prowapi.PeriodicJob, Job: name},
+			Status:     prowapi.ProwJobStatus{StartTime: metav1.NewTime(started), CompletionTime: &completed},
+		}
+	}
+
+	// Both jobs last started at the same instant: the phase-locked state.
+	lockedStart := time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
+
+	// Without spreading, both become due at the same moment and stay locked.
+	var lockedTriggers [2]int
+	for i, name := range names {
+		cfg := newCfg(false)
+		c := newCreateTrackingClient([]client.Object{finished(name, lockedStart)})
+		cfg.Periodics = cfg.Periodics[i : i+1]
+		if _, err := sync(c, &cfg, &fakeCron{}, lockedStart.Add(week+time.Minute)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		lockedTriggers[i] = len(c.created)
+	}
+	if lockedTriggers[0] != 1 || lockedTriggers[1] != 1 {
+		t.Errorf("without spreading both jobs should fire together, got %v", lockedTriggers)
+	}
+
+	// With spreading, each job fires at its own phase. Walk a full week and
+	// record when each one becomes due; the two must differ.
+	fired := map[string]time.Time{}
+	for i, name := range names {
+		cfg := newCfg(true)
+		cfg.Periodics = cfg.Periodics[i : i+1]
+		for min := 0; min <= int(week/time.Minute); min++ {
+			now := lockedStart.Add(time.Duration(min) * time.Minute)
+			c := newCreateTrackingClient([]client.Object{finished(name, lockedStart)})
+			if _, err := sync(c, &cfg, &fakeCron{}, now); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(c.created) > 0 {
+				fired[name] = now
+				break
+			}
+		}
+	}
+	if len(fired) != 2 {
+		t.Fatalf("expected both jobs to become due within a week, got %v", fired)
+	}
+	if fired[names[0]].Equal(fired[names[1]]) {
+		t.Errorf("spreading did not de-phase the herd: both fired at %v", fired[names[0]])
+	}
+	for name, at := range fired {
+		if d := at.Sub(lockedStart); d <= 0 || d > week {
+			t.Errorf("%s fired %v after the previous run, want within (0, %v]", name, d, week)
+		}
+	}
+	t.Logf("de-phased: %s at %v, %s at %v (delta %v)",
+		names[0], fired[names[0]], names[1], fired[names[1]],
+		fired[names[1]].Sub(fired[names[0]]).Abs())
+}
