@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -635,6 +636,9 @@ func TestLatestRerun(t *testing.T) {
 						State: prowapi.TriggeredState,
 					},
 				}
+				if tc.pjType == prowapi.PresubmitJob {
+					expectedProwJob.Labels[kube.IsOptionalLabel] = "false"
+				}
 
 				resp := rr.Result()
 				defer resp.Body.Close()
@@ -654,6 +658,65 @@ func TestLatestRerun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// latestRerun returns the ProwJob that a "latest configuration" rerun of pj would create.
+func latestRerun(t *testing.T, cfg *config.Config, pj *prowapi.ProwJob) prowapi.ProwJob {
+	t.Helper()
+	client := fake.NewSimpleClientset(pj).ProwV1().ProwJobs(pj.Namespace)
+	req := httptest.NewRequest(http.MethodGet, "/rerun?mode=latest&prowjob="+pj.Name, nil)
+	rr := httptest.NewRecorder()
+	getter := func() *config.Config { return cfg }
+	handleRerun(getter, client, false, nil, nil, nil, nil, nil, logrus.WithField("handler", "/rerun")).ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", rr.Code, rr.Body.String())
+	}
+	var res prowapi.ProwJob
+	if err := yaml.Unmarshal(rr.Body.Bytes(), &res); err != nil {
+		t.Fatalf("failed to unmarshal ProwJob: %v", err)
+	}
+	return res
+}
+
+func presubmitProwJob(name string, labels map[string]string) *prowapi.ProwJob {
+	return &prowapi.ProwJob{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "prowjobs", Labels: labels},
+		Spec: prowapi.ProwJobSpec{
+			Job:  "whoa",
+			Type: prowapi.PresubmitJob,
+			Refs: &prowapi.Refs{Org: "org", Repo: "repo", BaseRef: "master", Pulls: []prowapi.Pull{{Number: 1}}},
+		},
+	}
+}
+
+func TestLatestRerunIsOptionalLabel(t *testing.T) {
+	for _, optional := range []bool{false, true} {
+		t.Run(strconv.FormatBool(optional), func(t *testing.T) {
+			cfg := getPresubmitConfig()
+			cfg.PresubmitsStatic["org/repo"][0].Optional = optional
+			// The original job ran with the opposite value: the latest configuration wins.
+			pj := presubmitProwJob("original", map[string]string{kube.IsOptionalLabel: strconv.FormatBool(!optional)})
+
+			got := latestRerun(t, cfg, pj).Labels[kube.IsOptionalLabel]
+			if want := strconv.FormatBool(optional); got != want {
+				t.Errorf("expected label %s=%q, got %q", kube.IsOptionalLabel, want, got)
+			}
+		})
+	}
+}
+
+func TestLatestRerunDoesNotModifyConfig(t *testing.T) {
+	cfg := getPresubmitConfig()
+
+	latestRerun(t, cfg, presubmitProwJob("by-tide", map[string]string{kube.CreatedByTideLabel: "true"}))
+	if diff := cmp.Diff(getPresubmitConfig().PresubmitsStatic["org/repo"][0].Labels, cfg.PresubmitsStatic["org/repo"][0].Labels); diff != "" {
+		t.Errorf("rerun changed the labels in the job config (-want +got):\n%s", diff)
+	}
+
+	second := latestRerun(t, cfg, presubmitProwJob("by-hand", nil))
+	if got, ok := second.Labels[kube.CreatedByTideLabel]; ok {
+		t.Errorf("rerun got label %s=%q from an earlier rerun", kube.CreatedByTideLabel, got)
 	}
 }
 
