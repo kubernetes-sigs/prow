@@ -19,7 +19,8 @@ package pluginimports
 // We need to empty import all enabled plugins so that they will be linked into
 // any hook binary.
 import (
-	_ "sigs.k8s.io/prow/pkg/plugins/approve" // Import all enabled plugins.
+	_ "sigs.k8s.io/prow/pkg/plugins/aipolicy" // Import all enabled plugins.
+	_ "sigs.k8s.io/prow/pkg/plugins/approve"
 	_ "sigs.k8s.io/prow/pkg/plugins/assign"
 	_ "sigs.k8s.io/prow/pkg/plugins/blockade"
 	_ "sigs.k8s.io/prow/pkg/plugins/blunderbuss"
