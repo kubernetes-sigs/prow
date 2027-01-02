@@ -222,3 +222,78 @@ func TestMinimumSecretLength(t *testing.T) {
 		})
 	}
 }
+
+func TestReloadingCensorerStructuredSecrets(t *testing.T) {
+	awsFile := "[default]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG\nregion = us-west-2\n"
+	serviceAccount := `{"type":"service_account","project_id":"my-project-001","private_key_id":"abc123def456",` +
+		`"private_key":"-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----\n",` +
+		`"client_email":"prow@my-project-001.iam.gserviceaccount.com","token_uri":"https://oauth2.googleapis.com/token",` +
+		`"auth_uri":"https://accounts.google.com/o/oauth2/auth","universe_domain":"googleapis.com"}`
+	dockerConfig := `{"auths":{"registry.example.com":{"username":"bob smith","password":"hunter2hunter2","auth":"Ym9iOmh1bnRlcjI="}}}`
+	testCases := []struct {
+		name     string
+		secret   string
+		input    string
+		expected string
+	}{
+		{
+			name:     "JSON values under sensitive keys are censored on their own",
+			secret:   `{"clientSecret":"s3cretvalue","user":"admin","enabled":"yes","nested":{"apiTokens":["other-secret"]},"port":8080}`,
+			input:    "s3cretvalue other-secret admin yes 8080 clientSecret",
+			expected: "XXXXXXXXXXX XXXXXXXXXXXX admin yes 8080 clientSecret",
+		},
+		{
+			name:     "whole JSON document is still censored",
+			secret:   `{"a":"s3cretvalue"}`,
+			input:    `{"a":"s3cretvalue"} s3cretvalue`,
+			expected: "XXXXXXXXXXXXXXXXXXX s3cretvalue",
+		},
+		{
+			name:     "only the key holding the value decides, not its parent",
+			secret:   dockerConfig,
+			input:    "bob smith hunter2hunter2 Ym9iOmh1bnRlcjI= registry.example.com",
+			expected: "bob smith XXXXXXXXXXXXXX XXXXXXXXXXXXXXXX registry.example.com",
+		},
+		{
+			name:     "GCP service account key: key material is censored, identifiers and URLs are not",
+			secret:   serviceAccount,
+			input:    "service_account my-project-001 abc123def456 MIIEv https://oauth2.googleapis.com/token https://accounts.google.com/o/oauth2/auth googleapis.com",
+			expected: "service_account my-project-001 XXXXXXXXXXXX MIIEv https://oauth2.googleapis.com/token https://accounts.google.com/o/oauth2/auth googleapis.com",
+		},
+		{
+			name:     "INI values under sensitive keys are censored on their own",
+			secret:   awsFile,
+			input:    "AKIAEXAMPLE wJalrXUtnFEMI/K7MDENG default us-west-2 aws_access_key_id",
+			expected: "XXXXXXXXXXX XXXXXXXXXXXXXXXXXXXXX default us-west-2 aws_access_key_id",
+		},
+		{
+			name:     "a single line base64 token is not taken for INI",
+			secret:   "c2VjcmV0dG9rZW4xMjM0NQ==",
+			input:    "curl -H 'a=b' https://x.example/?q=1 c2VjcmV0dG9rZW4xMjM0NQ==",
+			expected: "curl -H 'a=b' https://x.example/?q=1 XXXXXXXXXXXXXXXXXXXXXXXX",
+		},
+		{
+			name:     "plain multi-line text is censored as a whole only",
+			secret:   "first line\nsecond line",
+			input:    "first line | second line",
+			expected: "first line | second line",
+		},
+		{
+			name:     "invalid JSON is censored as a whole only",
+			secret:   `{"token":"s3cretvalue"`,
+			input:    "s3cretvalue",
+			expected: "s3cretvalue",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			censorer := NewCensorer()
+			censorer.Refresh(testCase.secret)
+			input := []byte(testCase.input)
+			censorer.Censor(&input)
+			if diff := cmp.Diff(testCase.expected, string(input)); diff != "" {
+				t.Errorf("%s: got incorrect text after censoring: %v", testCase.name, diff)
+			}
+		})
+	}
+}
