@@ -20,11 +20,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	prowv1 "sigs.k8s.io/prow/pkg/apis/prowjobs/v1"
 	"sigs.k8s.io/prow/pkg/config"
 )
@@ -47,10 +51,12 @@ type cacheEntry struct {
 // External is a strategy that schedules a ProwJob on a specific cluster
 // based on the response of the ProwJob's Job name to given URL
 type External struct {
-	cfg       config.ExternalScheduling
-	cache     map[string]*cacheEntry
-	timestamp time.Time
-	log       *logrus.Entry
+	cfg            config.ExternalScheduling
+	cache          map[string]*cacheEntry
+	timestamp      time.Time
+	log            *logrus.Entry
+	fallbackReader client.Reader
+	fallbackKey    types.NamespacedName
 }
 
 // NewExternal creates a new External instance with caching
@@ -90,7 +96,7 @@ func query(url string, reqBody SchedulingRequest) (SchedulingResponse, error) {
 }
 
 // Schedule checks the cache for a valid response or queries the REST API if the cache is stale
-func (e *External) Schedule(_ context.Context, pj *prowv1.ProwJob) (Result, error) {
+func (e *External) Schedule(ctx context.Context, pj *prowv1.ProwJob) (Result, error) {
 	if time.Since(e.timestamp) > e.cfg.Cache.CleanupInterval.Duration {
 		e.cleanupCache()
 	}
@@ -101,8 +107,20 @@ func (e *External) Schedule(_ context.Context, pj *prowv1.ProwJob) (Result, erro
 	}
 
 	resp, err := query(e.cfg.URL, SchedulingRequest{Job: pj.Spec.Job})
+	if err == nil && e.fallbackReader != nil && strings.TrimSpace(resp.Cluster) == "" {
+		err = errors.New("external scheduler returned an empty cluster")
+	}
 	if err != nil {
-		e.log.WithField("job", pj.Spec.Job).WithField("cluster", pj.Spec.Cluster).Warn("scheduling failed, using Spec.Cluster entry")
+		log := e.log.WithError(err).WithField("job", pj.Spec.Job)
+		if e.fallbackReader != nil {
+			cluster, fallbackErr := e.fallbackCluster(ctx)
+			if fallbackErr == nil {
+				log.WithField("cluster", cluster).Warn("external scheduling failed, using ConfigMap fallback")
+				return Result{Cluster: cluster}, nil
+			}
+			log = log.WithField("fallback_error", fallbackErr)
+		}
+		log.WithField("cluster", pj.Spec.Cluster).Warn("scheduling failed, using Spec.Cluster entry")
 		return Result{Cluster: pj.Spec.Cluster}, nil
 	}
 

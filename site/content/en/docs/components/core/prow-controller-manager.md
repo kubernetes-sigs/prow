@@ -32,6 +32,26 @@ $ go run ./cmd/prow-controller-manager --help
 
 * [Deployment and RBAC manifest](https://github.com/kubernetes/k8s.io/blob/main/kubernetes/gke-prow/prow/prow-controller-manager.yaml)
 
+#### External scheduler fallback
+
+Set `scheduler.external.fallback_config_map` in the Prow configuration to enable a shared fallback pool for the external scheduler. Create the named ConfigMap in `prowjob_namespace` and grant the controller manager service account `get` on that ConfigMap.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scheduler-fallback
+  namespace: prow
+data:
+  clusters.yaml: |
+    - build-a
+    - build-b
+```
+
+When the external scheduler returns no usable assignment, the controller reads the ConfigMap and chooses uniformly among the distinct aliases. This choice takes precedence over the job's configured cluster. If the ConfigMap cannot be read or has an empty or invalid list, Prow uses the job's configured cluster.
+
+Include only configured cluster aliases that are acceptable best-effort destinations for jobs handled by the external scheduler.
+
 [Plank]: /docs/components/deprecated/plank/
 [Sinker]: /docs/components/core/sinker/
 [Crier]: /docs/components/core/crier/
