@@ -19,7 +19,6 @@ package fakegitserver
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,8 +30,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sirupsen/logrus"
 )
 
@@ -52,6 +49,9 @@ type RepoSetup struct {
 	// ".git") even if a file (directory) exists there already. This basically
 	// does a 'rm -rf' of the folder first.
 	Overwrite bool `json:"overwrite"`
+	// Object format (hash algorithm) of the repo, "sha1" (the default) or
+	// "sha256".
+	ObjectFormat string `json:"object_format,omitempty"`
 }
 
 func NewClient(host string, timeout time.Duration) *Client {
@@ -146,7 +146,7 @@ func SetupRepoHandler(gitReposParentDir string, mux *sync.Mutex) http.Handler {
 		// modifications of which could result in error like "exit status 255
 		// error: could not lock config file /root/.gitconfig". Use a mux to
 		// avoid this
-		repo, err := setupRepo(gitReposParentDir, &repoSetup, mux)
+		dir, err := setupRepo(gitReposParentDir, &repoSetup, mux)
 		if err != nil {
 			// Just log the error if the setup fails so that the developer can
 			// fix their error and retry without having to restart this server.
@@ -155,7 +155,7 @@ func SetupRepoHandler(gitReposParentDir string, mux *sync.Mutex) http.Handler {
 			return
 		}
 
-		msg, err := getLog(repo)
+		msg, err := getLog(dir)
 		if err != nil {
 			logrus.Errorf("failed to get repo stats: %v", err)
 			http.Error(w, err.Error(), 500)
@@ -165,7 +165,7 @@ func SetupRepoHandler(gitReposParentDir string, mux *sync.Mutex) http.Handler {
 	})
 }
 
-func setupRepo(gitReposParentDir string, repoSetup *RepoSetup, mux *sync.Mutex) (*git.Repository, error) {
+func setupRepo(gitReposParentDir string, repoSetup *RepoSetup, mux *sync.Mutex) (string, error) {
 	dir := filepath.Join(gitReposParentDir, repoSetup.Name+".git")
 	logger := logrus.WithField("directory", dir)
 
@@ -173,81 +173,73 @@ func setupRepo(gitReposParentDir string, repoSetup *RepoSetup, mux *sync.Mutex) 
 		if repoSetup.Overwrite {
 			if err := os.RemoveAll(dir); err != nil {
 				logger.Error("(overwrite) could not remove directory")
-				return nil, err
+				return "", err
 			}
 		} else {
-			return nil, fmt.Errorf("path %s already exists but overwrite is not enabled; aborting", dir)
+			return "", fmt.Errorf("path %s already exists but overwrite is not enabled; aborting", dir)
 		}
 	}
 
 	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
 		logger.Error("could not create directory")
-		return nil, err
+		return "", err
 	}
 
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
+	objectFormat := repoSetup.ObjectFormat
+	if objectFormat == "" {
+		objectFormat = "sha1"
+	}
+	// Setup scripts expect a "master" branch. Skip templates, so that hooks
+	// from a system-wide init.templateDir do not run in the setup script.
+	if _, err := runGit(dir, "init", "--quiet", "--template=", "--initial-branch=master", "--object-format="+objectFormat); err != nil {
 		logger.Error("could not initialize git repo in directory")
-		return nil, err
+		return "", err
 	}
 
 	// Steps below might update global git config, lock it to avoid collision.
 	mux.Lock()
 	defer mux.Unlock()
-	if err := setGitConfigOptions(repo); err != nil {
+	if err := setGitConfigOptions(dir); err != nil {
 		logger.Error("config setup failed")
-		return nil, err
+		return "", err
 	}
 
 	if err := runSetupScript(dir, repoSetup.Script); err != nil {
 		logger.Error("running the repo setup script failed")
-		return nil, err
+		return "", err
 	}
 
 	logger.Infof("successfully ran setup script in %s", dir)
 
-	if err := convertToBareRepo(repo, dir); err != nil {
+	if err := convertToBareRepo(dir); err != nil {
 		logger.Error("conversion to bare repo failed")
-		return nil, err
+		return "", err
 	}
-
-	repo, err = git.PlainOpen(dir)
-	if err != nil {
-		logger.Error("could not reopen repo")
-		return nil, err
-	}
-	return repo, nil
+	return dir, nil
 }
 
 // getLog creates a report of Git repo statistics.
-func getLog(repo *git.Repository) (string, error) {
-	var stats string
-
-	// Show `git log --all` equivalent.
-	ref, err := repo.Head()
-	if err != nil {
-		return "", errors.New("could not get HEAD")
-	}
-	commits, err := repo.Log(&git.LogOptions{From: ref.Hash(), All: true})
-	if err != nil {
-		return "", errors.New("could not get git logs")
-	}
-	_ = commits.ForEach(func(commit *object.Commit) error {
-		stats += fmt.Sprintln(commit)
-		return nil
-	})
-
-	return stats, nil
+func getLog(repoPath string) (string, error) {
+	return runGit(repoPath, "log", "--all")
 }
 
-func convertToBareRepo(repo *git.Repository, repoPath string) error {
-	// Convert to a bare repo.
-	config, err := repo.Config()
+func runGit(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	// Like the setup script, run without the server's HOME and GIT_* variables.
+	cmd.Env = []string{}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, bytes.TrimSpace(out))
+	}
+	return string(out), nil
+}
+
+func convertToBareRepo(repoPath string) error {
+	// Convert to a bare repo.
+	if _, err := runGit(repoPath, "config", "core.bare", "true"); err != nil {
 		return err
 	}
-	config.Core.IsBare = true
-	repo.SetConfig(config)
 
 	tempDir, err := os.MkdirTemp("", "fgs")
 	if err != nil {
@@ -301,15 +293,12 @@ func runSetupScript(repoPath, script string) error {
 	return cmd.Run()
 }
 
-func setGitConfigOptions(r *git.Repository) error {
-	config, err := r.Config()
-	if err != nil {
-		return err
-	}
-
+func setGitConfigOptions(repoPath string) error {
 	// Ensure that the given Git repo allows anonymous push access. This is
 	// required for unauthenticated clients to push to the repo over HTTP.
-	config.Raw.SetOption("http", "", "receivepack", "true")
+	if _, err := runGit(repoPath, "config", "http.receivepack", "true"); err != nil {
+		return err
+	}
 
 	// Advertise all objects. This allows clients to fetch by raw commit SHAs,
 	// avoiding the dreaded
@@ -317,9 +306,6 @@ func setGitConfigOptions(r *git.Repository) error {
 	// 		Server does not allow request for unadvertised object <SHA>
 	//
 	// error.
-	config.Raw.SetOption("uploadpack", "", "allowAnySHA1InWant", "true")
-
-	r.SetConfig(config)
-
-	return nil
+	_, err := runGit(repoPath, "config", "uploadpack.allowAnySHA1InWant", "true")
+	return err
 }
