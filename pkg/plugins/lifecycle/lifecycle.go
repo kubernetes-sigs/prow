@@ -46,7 +46,7 @@ func help(config *plugins.Configuration, _ []config.OrgRepo) (*pluginhelp.Plugin
 		Usage:       "/close [not-planned]",
 		Description: "Closes an issue or PR.",
 		Featured:    false,
-		WhoCanUse:   "Authors and collaborators on the repository can trigger this command.",
+		WhoCanUse:   "Authors, collaborators on the repository, and configured trusted GitHub apps can trigger this command.",
 		Examples:    []string{"/close", "/close not-planned"},
 	})
 	pluginHelp.AddCommand(pluginhelp.Command{
@@ -79,7 +79,7 @@ func lifecycleHandleGenericComment(pc plugins.Agent, e github.GenericCommentEven
 	if err := handleReopen(gc, log, &e); err != nil {
 		return err
 	}
-	if err := handleClose(gc, log, &e); err != nil {
+	if err := handleClose(gc, log, &e, pc.PluginConfig.Lifecycle.TrustedApps); err != nil {
 		return err
 	}
 	return handle(gc, log, &e)

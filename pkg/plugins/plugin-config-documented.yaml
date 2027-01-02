@@ -487,6 +487,14 @@ lgtm:
       # StickyLgtmTeam specifies the GitHub team whose members are trusted with sticky LGTM,
       # which eliminates the need to re-lgtm minor fixes/updates.
       trusted_team_for_sticky_lgtm: ' '
+lifecycle:
+    # TrustedApps is the explicit list of GitHub apps whose comments are allowed
+    # to close issues and pull requests the same way org members and repo
+    # collaborators are. The list should contain usernames of each GitHub App
+    # without the [bot] suffix, for automations that cannot be added as
+    # collaborators. By default, lifecycle ignores this list.
+    trusted_apps:
+        - ""
 milestone_applier:
     "": null
 override:

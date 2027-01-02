@@ -85,6 +85,7 @@ func TestCloseComment(t *testing.T) {
 		shouldClose   bool
 		shouldComment bool
 		isPr          bool
+		trustedApps   []string
 	}{
 		{
 			name:          "non-close comment",
@@ -256,6 +257,37 @@ func TestCloseComment(t *testing.T) {
 			shouldComment: true,
 		},
 		{
+			name:          "close by trusted app on active issue",
+			action:        github.GenericCommentActionCreated,
+			state:         "open",
+			stateReason:   "completed",
+			body:          "/close",
+			commenter:     "trusted-bot[bot]",
+			shouldClose:   true,
+			shouldComment: true,
+			trustedApps:   []string{"trusted-bot"},
+		},
+		{
+			name:          "trusted app list does not allow other bots",
+			action:        github.GenericCommentActionCreated,
+			state:         "open",
+			body:          "/close",
+			commenter:     "other-bot[bot]",
+			shouldClose:   false,
+			shouldComment: true,
+			trustedApps:   []string{"trusted-bot"},
+		},
+		{
+			name:          "trusted app entry does not allow the bare app name",
+			action:        github.GenericCommentActionCreated,
+			state:         "open",
+			body:          "/close",
+			commenter:     "trusted-bot",
+			shouldClose:   false,
+			shouldComment: true,
+			trustedApps:   []string{"trusted-bot"},
+		},
+		{
 			name:          "cannot close PR as not planned",
 			action:        github.GenericCommentActionCreated,
 			state:         "open",
@@ -278,7 +310,7 @@ func TestCloseComment(t *testing.T) {
 			IssueAuthor: github.User{Login: "author"},
 			IsPR:        tc.isPr,
 		}
-		if err := handleClose(fc, logrus.WithField("plugin", "fake-close"), e); err != nil {
+		if err := handleClose(fc, logrus.WithField("plugin", "fake-close"), e, tc.trustedApps); err != nil {
 			t.Errorf("For case %s, didn't expect error from handle: %v", tc.name, err)
 			continue
 		}

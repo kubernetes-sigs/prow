@@ -19,6 +19,8 @@ package lifecycle
 import (
 	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 
@@ -53,7 +55,16 @@ func isActive(gc closeClient, org, repo string, number int) (bool, error) {
 	return true, nil
 }
 
-func handleClose(gc closeClient, log *logrus.Entry, e *github.GenericCommentEvent) error {
+// Reports whether the login has a [bot] suffix and its app name is trusted.
+func isTrustedApp(login string, trustedApps []string) bool {
+	name, ok := strings.CutSuffix(login, "[bot]")
+	if !ok {
+		return false
+	}
+	return slices.Contains(trustedApps, name)
+}
+
+func handleClose(gc closeClient, log *logrus.Entry, e *github.GenericCommentEvent, trustedApps []string) error {
 	// Only consider open issues and new comments.
 	if e.IssueState != "open" || e.Action != github.GenericCommentActionCreated {
 		return nil
@@ -81,8 +92,8 @@ func handleClose(gc closeClient, log *logrus.Entry, e *github.GenericCommentEven
 		active = true // Fail active
 	}
 
-	// Only authors and collaborators are allowed to close active issues.
-	if !isAuthor && !isCollaborator && active {
+	// Only authors, collaborators and trusted apps are allowed to close active issues.
+	if !isAuthor && !isCollaborator && !isTrustedApp(commentAuthor, trustedApps) && active {
 		response := "You can't close an active issue/PR unless you authored it or you are a collaborator."
 		log.Infof("Commenting \"%s\".", response)
 		return gc.CreateComment(
