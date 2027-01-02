@@ -54,6 +54,7 @@ func Run(refs prowapi.Refs, dir, gitUserName, gitUserEmail, cookiePath string, e
 		user, err = userGenerator()
 		if err != nil {
 			logrus.WithError(err).Warn("Cannot generate user")
+			record.Failed = true
 			return record
 		}
 	}
@@ -61,6 +62,7 @@ func Run(refs prowapi.Refs, dir, gitUserName, gitUserEmail, cookiePath string, e
 		token, err = tokenGenerator(refs.Org)
 		if err != nil {
 			logrus.WithError(err).Warnf("Cannot generate token for %s", refs.Org)
+			record.Failed = true
 			return record
 		}
 	}
